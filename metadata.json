@@ -1,0 +1,6 @@
+{
+  "name": "Crête & Foulée",
+  "description": "Jeu mobile de jogging et de trail réaliste : crée ton coureur, gère ton effort, choisis tes terrains, équipe-toi et vise l'UTMB et la Diagonale des Fous.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

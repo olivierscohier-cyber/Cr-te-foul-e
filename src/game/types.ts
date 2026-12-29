@@ -1,0 +1,171 @@
+export type Sex = 'homme' | 'femme' | 'autre';
+
+export type MentalStatKey = 'concentre' | 'content' | 'impulsif';
+export type PhysicalStatKey = 'endurant' | 'resistant' | 'recuperation';
+export type TerrainType =
+  | 'foret'
+  | 'route'
+  | 'roche'
+  | 'neige'
+  | 'montee'
+  | 'descente'
+  | 'plaine';
+
+export type MentalStats = Record<MentalStatKey, number>;
+export type PhysicalStats = Record<PhysicalStatKey, number>;
+export type TerrainStats = Record<TerrainType, number>;
+
+export type EquipmentCategory = 'chaussures' | 'hydratation' | 'alimentation' | 'accessoire';
+
+export interface EquipmentItem {
+  id: string;
+  name: string;
+  category: EquipmentCategory;
+  price: number;
+  description: string;
+  effectLabel: string;
+  /** Shoes: speed/efficiency factor (0..1 scale) */
+  shoeBonus?: number;
+  /** Hydration: charges per race & recovery multiplier */
+  hydrationCharges?: number;
+  hydrationRecovery?: number;
+  /** Nutrition: energy restore & speed boost duration */
+  energyRestore?: number;
+  boostStrength?: number;
+  boostDuration?: number;
+  /** Accessory bonuses */
+  concentrationBonus?: number;
+  efficiencyBonus?: number;
+}
+
+export type RaceBiome = 'village' | 'forest' | 'alpine';
+
+export interface RaceDefinition {
+  id: string;
+  name: string;
+  region: string;
+  distanceKm: number;
+  elevationGainM: number;
+  durationSeconds: number;
+  entryFee: number;
+  requiredTickets: number;
+  botCount: number;
+  prizeMoneyTop1: number;
+  prizeTicketsTop1: number;
+  biome: RaceBiome;
+  dominantTerrains: TerrainType[];
+  description: string;
+  imageKey: 'villageRoad' | 'forestTrail' | 'snowGlacier' | 'heroAlpine';
+  prestigeLabel: string;
+}
+
+export interface CharacterData {
+  name: string;
+  sex: Sex;
+  mental: MentalStats;
+  physical: PhysicalStats;
+  terrains: TerrainStats;
+}
+
+export interface InventoryState {
+  ownedGearIds: string[];
+  equippedShoesId: string | null;
+  equippedHydrationId: string | null;
+  hasHeadphones: boolean;
+  hasGpsWatch: boolean;
+  powderCount: number;
+  gelCount: number;
+}
+
+export interface RaceRecord {
+  raceId: string;
+  raceName: string;
+  position: number;
+  totalParticipants: number;
+  timeSeconds: number;
+  earnedMoney: number;
+  earnedTickets: number;
+  dateIso: string;
+}
+
+export type DailyRewardKind = 'gel_box' | 'jogging_bag' | 'mountain_pass';
+
+export interface DailyRewardState {
+  lastClaimDate: string | null; // YYYY-MM-DD
+  streak: number;
+}
+
+export interface DailyRewardGrant {
+  kind: DailyRewardKind;
+  title: string;
+  subtitle: string;
+  streak: number;
+  money?: number;
+  tickets?: number;
+  itemId?: string;
+  powderBonus?: number;
+  gelBonus?: number;
+  freeRaceId?: string;
+}
+
+export interface SaveState {
+  version: number;
+  character: CharacterData | null;
+  money: number;
+  tickets: number;
+  inventory: InventoryState;
+  lastRacePosition: number | null;
+  bestPositions: Record<string, number>;
+  history: RaceRecord[];
+  freeRacePasses: string[]; // raceIds playable for free once
+  dailyReward: DailyRewardState;
+  muted: boolean;
+  adsWatched: number;
+}
+
+export interface RaceSegment {
+  curve: number; // -1.2 to +1.2
+  slope: number; // -1 (descent) to +1 (steep climb)
+  lanes: [TerrainType, TerrainType, TerrainType];
+  hasCheckpoint?: boolean;
+  propLeft?: 'tree' | 'rock' | 'chalet' | 'snow' | 'spectator' | 'sign' | null;
+  propRight?: 'tree' | 'rock' | 'chalet' | 'snow' | 'spectator' | 'sign' | null;
+}
+
+export interface LiveRaceHud {
+  elapsedSeconds: number;
+  durationSeconds: number;
+  distanceKm: number;
+  totalDistanceKm: number;
+  progress: number; // 0..1
+  position: number;
+  totalParticipants: number;
+  energy: number; // 0..100
+  effort: number; // 0..100
+  speedKmh: number;
+  currentTerrain: TerrainType;
+  laneTerrains: [TerrainType, TerrainType, TerrainType];
+  currentLane: 0 | 1 | 2;
+  slope: number;
+  isWalking: boolean;
+  boostTimer: number;
+  hydrationTimer: number;
+  hydrationChargesLeft: number;
+  hydrationMaxCharges: number;
+  powderLeft: number;
+  gelLeft: number;
+  bumpedFlash: number;
+}
+
+export interface FinishedRaceOutcome {
+  raceId: string;
+  position: number;
+  totalParticipants: number;
+  timeSeconds: number;
+  earnedMoney: number;
+  earnedTickets: number;
+  usedFreePass: boolean;
+  powderUsed: number;
+  gelUsed: number;
+  didTopTen: boolean;
+}
