@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyDailyReward,
+  buildRaceCourse,
   buyEquipment,
   calculateRaceRewards,
   canAccessRace,
   canClaimDailyReward,
+  computeCourseElevationTotals,
   computeRunnerDynamics,
   computeStartPosition,
   createDefaultStats,
@@ -142,4 +144,29 @@ test('daily rewards cap at once per day and unlock gel box, bag, or mountain pas
   assert.equal(grantMountain.streak, 2);
   const s2 = applyDailyReward(s1, grantMountain, '2026-12-30');
   assert.ok(s2.freeRacePasses.length === 1);
+});
+
+test('generated course cumulative D+ and D- accurately match every race definition', () => {
+  for (const race of RACES_CATALOG) {
+    const course = buildRaceCourse(race);
+    const totals = computeCourseElevationTotals(course);
+    assert.ok(
+      Math.abs(totals.gainM - race.elevationGainM) <= 3,
+      `${race.id} D+ mismatch: got ${totals.gainM}, expected ${race.elevationGainM}`,
+    );
+    assert.ok(
+      Math.abs(totals.lossM - race.elevationLossM) <= 3,
+      `${race.id} D- mismatch: got ${totals.lossM}, expected ${race.elevationLossM}`,
+    );
+    assert.ok(course.some((s) => s.hasRiver), `${race.id} should feature a scenic river crossing`);
+  }
+});
+
+test('classifyGLBFileName recognizes Jog Forward.glb, Walking.glb, and Jogging Stumble.glb', async () => {
+  const { classifyGLBFileName, WALK_TO_JOG_SPEED_KMH } = await import('./glbRunnerManager');
+  assert.equal(WALK_TO_JOG_SPEED_KMH, 6.5);
+  assert.equal(classifyGLBFileName('Jog Forward.glb'), 'jog');
+  assert.equal(classifyGLBFileName('Walking.glb'), 'walk');
+  assert.equal(classifyGLBFileName('Jogging Stumble.glb'), 'stumble');
+  assert.equal(classifyGLBFileName('unknown_mesh.glb'), null);
 });

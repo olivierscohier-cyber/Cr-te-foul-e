@@ -597,10 +597,41 @@ export function applyDailyReward(
   };
 }
 
-/** Deterministic course segment generator for a race */
+export function computeCourseElevationTotals(segments: RaceSegment[]): {
+  gainM: number;
+  lossM: number;
+  minAltM: number;
+  maxAltM: number;
+} {
+  let gainM = 0;
+  let lossM = 0;
+  let minAltM = Infinity;
+  let maxAltM = -Infinity;
+  for (let i = 0; i < segments.length; i++) {
+    const alt = segments[i].altitudeM;
+    if (alt < minAltM) minAltM = alt;
+    if (alt > maxAltM) maxAltM = alt;
+    if (i > 0) {
+      const diff = alt - segments[i - 1].altitudeM;
+      if (diff > 0) gainM += diff;
+      else if (diff < 0) lossM += -diff;
+    }
+  }
+  if (!Number.isFinite(minAltM)) {
+    minAltM = 0;
+    maxAltM = 0;
+  }
+  return {
+    gainM: Math.round(gainM),
+    lossM: Math.round(lossM),
+    minAltM: Math.round(minAltM),
+    maxAltM: Math.round(maxAltM),
+  };
+}
+
+/** Deterministic course segment generator whose cumulative D+ and D- exactly match race metadata */
 export function buildRaceCourse(race: RaceDefinition): RaceSegment[] {
   const totalSegments = Math.max(120, Math.round(race.durationSeconds * 4));
-  const segments: RaceSegment[] = [];
   let hash = 0;
   for (let i = 0; i < race.id.length; i++) {
     hash = (hash * 31 + race.id.charCodeAt(i)) >>> 0;
@@ -609,6 +640,59 @@ export function buildRaceCourse(race: RaceDefinition): RaceSegment[] {
     hash = (hash * 1664525 + 1013904223) >>> 0;
     return hash / 4294967296;
   };
+
+  // 1. Build a smooth, scenic multi-col elevation wave matching the race character
+  const colsCount =
+    race.distanceKm >= 120 ? 5
+      : race.distanceKm >= 40 ? 4
+        : race.distanceKm >= 18 ? 3
+          : 2;
+
+  const rawDeltas = new Array<number>(totalSegments).fill(0);
+  const peakPhases = Array.from({ length: colsCount }, (_, k) =>
+    0.12 + (k + 0.35 + (rand() - 0.5) * 0.25) * (0.78 / colsCount),
+  );
+  const peakAmps = Array.from({ length: colsCount }, (_, k) =>
+    0.6 + (k === Math.floor(colsCount / 2) ? 0.45 : rand() * 0.5),
+  );
+  const peakWidths = Array.from({ length: colsCount }, () => 0.055 + rand() * 0.045);
+
+  const rawAlt = new Array<number>(totalSegments).fill(0);
+  for (let i = 0; i < totalSegments; i++) {
+    const t = i / Math.max(1, totalSegments - 1);
+    let h = 0;
+    for (let k = 0; k < colsCount; k++) {
+      const dist = (t - peakPhases[k]) / peakWidths[k];
+      h += peakAmps[k] * Math.exp(-dist * dist * 1.6);
+    }
+    // Gentle rolling trail undulation
+    h += Math.sin(t * Math.PI * (colsCount * 3.2)) * 0.1 + Math.sin(t * Math.PI * 11) * 0.04;
+    rawAlt[i] = h;
+  }
+
+  // Smooth raw deltas and ensure both climbs & descents exist
+  let rawGain = 0;
+  let rawLoss = 0;
+  for (let i = 1; i < totalSegments; i++) {
+    const d = rawAlt[i] - rawAlt[i - 1];
+    rawDeltas[i] = d;
+    if (d > 0) rawGain += d;
+    else rawLoss += -d;
+  }
+  const gainScale = rawGain > 0 ? race.elevationGainM / rawGain : 0;
+  const lossScale = rawLoss > 0 ? race.elevationLossM / rawLoss : 0;
+
+  const altitudes = new Array<number>(totalSegments).fill(race.baseAltitudeM);
+  const gradePcts = new Array<number>(totalSegments).fill(0);
+  const segDistM = Math.max(1, (race.distanceKm * 1000) / Math.max(1, totalSegments - 1));
+
+  for (let i = 1; i < totalSegments; i++) {
+    const scaledDelta = rawDeltas[i] >= 0 ? rawDeltas[i] * gainScale : rawDeltas[i] * lossScale;
+    altitudes[i] = altitudes[i - 1] + scaledDelta;
+    // Grade % (clamped realistically for trail running while visually dramatic)
+    const rawPct = (scaledDelta / segDistM) * 100;
+    gradePcts[i] = Math.max(-22, Math.min(24, Math.round(rawPct * 10) / 10));
+  }
 
   const dom = race.dominantTerrains;
   const altTerrains: TerrainType[] =
@@ -620,66 +704,96 @@ export function buildRaceCourse(race: RaceDefinition): RaceSegment[] {
 
   let currentCurve = 0;
   let targetCurve = 0;
-  let currentSlope = 0;
-  let targetSlope = 0;
   let activeZoneTerrain = dom[0] ?? 'route';
   let sideLeftTerrain = altTerrains[0] ?? 'plaine';
   let sideRightTerrain = altTerrains[1] ?? 'foret';
 
+  // Place scenic river crossings deterministically across valleys/low points
+  const riverIndices = new Set<number>();
+  const riverCount = race.biome === 'village' ? 1 : race.distanceKm >= 45 ? 3 : 2;
+  for (let r = 0; r < riverCount; r++) {
+    const idx = Math.floor(totalSegments * (0.18 + (r * 0.62) / Math.max(1, riverCount) + rand() * 0.08));
+    riverIndices.add(Math.max(12, Math.min(totalSegments - 14, idx)));
+  }
+
+  const segments: RaceSegment[] = [];
+  const maxAlt = Math.max(...altitudes);
+  const minAlt = Math.min(...altitudes);
+  const altRange = Math.max(1, maxAlt - minAlt);
+
   for (let i = 0; i < totalSegments; i++) {
-    if (i % 14 === 0) {
-      targetCurve = i < 10 ? 0 : (rand() - 0.5) * 1.4;
+    if (i % 16 === 0) {
+      targetCurve = i < 8 ? 0 : (rand() - 0.5) * 1.15;
     }
-    if (i % 18 === 0) {
-      if (race.biome === 'village') {
-        targetSlope = (rand() - 0.45) * 0.28;
-      } else {
-        targetSlope = (rand() - 0.42) * 0.92;
-      }
-      if (targetSlope > 0.32) {
+    const gradePct = gradePcts[i];
+    const slopeNorm = Math.max(-0.95, Math.min(0.95, gradePct / 16));
+    const altFrac = (altitudes[i] - minAlt) / altRange;
+
+    if (i % 14 === 0) {
+      if (gradePct > 5.2) {
         activeZoneTerrain = 'montee';
-      } else if (targetSlope < -0.3) {
+      } else if (gradePct < -5.2) {
         activeZoneTerrain = 'descente';
+      } else if (race.biome === 'alpine' && altFrac > 0.72 && dom.includes('neige')) {
+        activeZoneTerrain = 'neige';
       } else {
         activeZoneTerrain = dom[Math.floor(rand() * dom.length)] ?? 'route';
       }
       sideLeftTerrain =
-        rand() < 0.65 ? altTerrains[Math.floor(rand() * altTerrains.length)] : activeZoneTerrain;
+        rand() < 0.62 ? altTerrains[Math.floor(rand() * altTerrains.length)] : activeZoneTerrain;
       sideRightTerrain =
-        rand() < 0.65 ? altTerrains[Math.floor(rand() * altTerrains.length)] : activeZoneTerrain;
+        rand() < 0.62 ? altTerrains[Math.floor(rand() * altTerrains.length)] : activeZoneTerrain;
     }
 
-    currentCurve += (targetCurve - currentCurve) * 0.14;
-    currentSlope += (targetSlope - currentSlope) * 0.12;
+    currentCurve += (targetCurve - currentCurve) * 0.12;
+
+    const hasRiver = riverIndices.has(i) || riverIndices.has(i - 1);
+    const hasSnowPatch =
+      race.biome === 'alpine' && (altFrac > 0.64 || activeZoneTerrain === 'neige' || sideLeftTerrain === 'neige' || sideRightTerrain === 'neige');
+    const hasMud =
+      !hasRiver &&
+      !hasSnowPatch &&
+      ((race.biome === 'forest' && (activeZoneTerrain === 'foret' || rand() < 0.18)) ||
+        (race.biome === 'village' && sideLeftTerrain === 'foret' && rand() < 0.14) ||
+        (race.biome === 'alpine' && altFrac < 0.35 && rand() < 0.1));
 
     let propLeft: RaceSegment['propLeft'] = null;
     let propRight: RaceSegment['propRight'] = null;
-    if (i % 3 === 0) {
+    if (i % 2 === 0 && !hasRiver) {
       const r = rand();
       if (race.biome === 'village') {
-        propLeft = r < 0.35 ? 'chalet' : r < 0.72 ? 'tree' : 'spectator';
+        propLeft = r < 0.25 ? 'chalet' : r < 0.68 ? 'tree' : r < 0.85 ? 'spectator' : 'rock';
       } else if (race.biome === 'forest') {
-        propLeft = r < 0.76 ? 'tree' : r < 0.9 ? 'rock' : 'spectator';
+        propLeft = r < 0.72 ? 'tree' : r < 0.88 ? 'rock' : r < 0.96 ? 'spectator' : 'sign';
       } else {
-        propLeft = r < 0.42 ? 'rock' : r < 0.74 ? 'snow' : r < 0.9 ? 'tree' : 'spectator';
+        propLeft = altFrac > 0.68
+          ? (r < 0.45 ? 'rock' : r < 0.86 ? 'snow' : 'sign')
+          : (r < 0.38 ? 'rock' : r < 0.76 ? 'tree' : r < 0.9 ? 'snow' : 'spectator');
       }
     }
-    if ((i + 1) % 3 === 0) {
+    if ((i + 1) % 2 === 0 && !hasRiver) {
       const r = rand();
       if (race.biome === 'village') {
-        propRight = r < 0.3 ? 'chalet' : r < 0.65 ? 'tree' : 'spectator';
+        propRight = r < 0.22 ? 'chalet' : r < 0.65 ? 'tree' : r < 0.82 ? 'spectator' : 'sign';
       } else if (race.biome === 'forest') {
-        propRight = r < 0.78 ? 'tree' : r < 0.92 ? 'rock' : 'sign';
+        propRight = r < 0.74 ? 'tree' : r < 0.9 ? 'rock' : 'sign';
       } else {
-        propRight = r < 0.42 ? 'rock' : r < 0.72 ? 'snow' : r < 0.88 ? 'tree' : 'sign';
+        propRight = altFrac > 0.68
+          ? (r < 0.46 ? 'rock' : r < 0.88 ? 'snow' : 'spectator')
+          : (r < 0.4 ? 'rock' : r < 0.78 ? 'tree' : r < 0.92 ? 'snow' : 'sign');
       }
     }
 
     segments.push({
-      curve: Math.max(-1.0, Math.min(1.0, currentCurve)),
-      slope: Math.max(-0.9, Math.min(0.9, currentSlope)),
+      curve: Math.max(-0.9, Math.min(0.9, currentCurve)),
+      slope: slopeNorm,
+      gradePct,
+      altitudeM: Math.round(altitudes[i] * 10) / 10,
       lanes: [sideLeftTerrain, activeZoneTerrain, sideRightTerrain],
       hasCheckpoint: i > 0 && i % Math.round(totalSegments / 5) === 0,
+      hasMud,
+      hasRiver,
+      hasSnowPatch,
       propLeft,
       propRight,
     });

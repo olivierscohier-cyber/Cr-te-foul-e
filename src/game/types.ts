@@ -46,6 +46,8 @@ export interface RaceDefinition {
   region: string;
   distanceKm: number;
   elevationGainM: number;
+  elevationLossM: number;
+  baseAltitudeM: number;
   durationSeconds: number;
   entryFee: number;
   requiredTickets: number;
@@ -126,8 +128,13 @@ export interface SaveState {
 export interface RaceSegment {
   curve: number; // -1.2 to +1.2
   slope: number; // -1 (descent) to +1 (steep climb)
+  gradePct: number; // actual grade in % (e.g. -14 to +18)
+  altitudeM: number; // cumulative elevation at this segment
   lanes: [TerrainType, TerrainType, TerrainType];
   hasCheckpoint?: boolean;
+  hasMud?: boolean;
+  hasRiver?: boolean;
+  hasSnowPatch?: boolean;
   propLeft?: 'tree' | 'rock' | 'chalet' | 'snow' | 'spectator' | 'sign' | null;
   propRight?: 'tree' | 'rock' | 'chalet' | 'snow' | 'spectator' | 'sign' | null;
 }
@@ -147,7 +154,12 @@ export interface LiveRaceHud {
   laneTerrains: [TerrainType, TerrainType, TerrainType];
   currentLane: 0 | 1 | 2;
   slope: number;
+  gradePct: number;
+  altitudeM: number;
+  inMud: boolean;
+  overRiver: boolean;
   isWalking: boolean;
+  animState?: 'walk' | 'jog' | 'stumble';
   boostTimer: number;
   hydrationTimer: number;
   hydrationChargesLeft: number;
