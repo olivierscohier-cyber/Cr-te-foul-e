@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Flag,
   Gift,
@@ -6,16 +6,10 @@ import {
   Play,
   ShoppingBag,
   Ticket,
-  Upload,
   User,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import {
-  setupGLBUploadButton,
-  sharedGLBRunnerManager,
-  type GLBPackStatus,
-} from '../game/glbRunnerManager';
 import { GAME_ASSETS } from '../game/assets';
 import { RACES_CATALOG, TERRAIN_META } from '../game/catalog';
 import {
@@ -54,44 +48,20 @@ export function RaceHub({
   onToggleMute,
   onResetCharacter,
 }: RaceHubProps) {
+  const defaultFeatured =
+    RACES_CATALOG.find((r) => {
+      const access = canAccessRace(state, r);
+      return access.unlocked && !state.bestPositions[r.id];
+    }) ?? RACES_CATALOG[0];
+
   const [tab, setTab] = useState<HubTab>('races');
+  const [selectedRaceId, setSelectedRaceId] = useState<string>(defaultFeatured.id);
   const [showDaily, setShowDaily] = useState(false);
   const [recoveryRace, setRecoveryRace] = useState<RaceDefinition | null>(null);
-  const uploadBtnRef = useRef<HTMLButtonElement | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const [glbStatus, setGlbStatus] = useState<GLBPackStatus>(() => sharedGLBRunnerManager.getStatus());
-  const [glbLoading, setGlbLoading] = useState(false);
-  const [glbToast, setGlbToast] = useState<string | null>(null);
 
   useEffect(() => {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [tab]);
-
-  useEffect(() => {
-    const btn = uploadBtnRef.current;
-    if (!btn) return;
-    const showToast = (msg: string) => {
-      setGlbToast(msg);
-      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = window.setTimeout(() => setGlbToast(null), 3200);
-    };
-    const cleanup = setupGLBUploadButton(btn, sharedGLBRunnerManager, {
-      onLoading: (loading) => setGlbLoading(loading),
-      onLoaded: (status) => {
-        setGlbStatus(status);
-        showToast(
-          `${status.count}/3 modèle${status.count > 1 ? 's' : ''} .glb prêt${status.count > 1 ? 's' : ''} pour la course`,
-        );
-      },
-      onError: (msg) => showToast(msg),
-    });
-    const unsub = sharedGLBRunnerManager.onChange((status) => setGlbStatus(status));
-    return () => {
-      cleanup();
-      unsub();
-      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-    };
-  }, []);
 
   const raceProfiles = useMemo(() => {
     const map: Record<string, RaceSegment[]> = {};
@@ -103,13 +73,12 @@ export function RaceHub({
 
   const rewardReady = canClaimDailyReward(state);
 
-  const featuredRace =
-    RACES_CATALOG.find((r) => {
-      const access = canAccessRace(state, r);
-      return access.unlocked && !state.bestPositions[r.id];
-    }) ?? RACES_CATALOG[0];
+  const selectedRace =
+    RACES_CATALOG.find((r) => r.id === selectedRaceId) ?? defaultFeatured;
+  const selectedAccess = canAccessRace(state, selectedRace);
+  const selectedBest = state.bestPositions[selectedRace.id];
 
-  const handleSelectRace = (race: RaceDefinition) => {
+  const handleLaunchRace = (race: RaceDefinition) => {
     soundEngine.playClick();
     const access = canAccessRace(state, race);
     if (!access.unlocked) return;
@@ -121,253 +90,266 @@ export function RaceHub({
   };
 
   return (
-    <div className="min-h-screen bg-[#f4f5f6] text-[#11171a] pb-24">
-      {/* Compact single-row solid app bar */}
+    <div className="min-h-[100dvh] bg-[#f4f5f6] text-[#11171a] pb-16 md:pb-5 landscape-short:pb-3">
+      {/* Compact Single-Row App Bar (includes inline tabs on md+ and landscape-short) */}
       <header className="sticky top-0 z-30 border-b border-[#dfe4e8] bg-white shadow-[0_1px_2px_rgba(17,23,26,0.04)]">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 px-3 sm:gap-4 sm:px-6">
-          <span className="font-display shrink-0 whitespace-nowrap text-xl font-extrabold tracking-tight text-[#11171a] sm:text-2xl">
+        <div className="mx-auto flex h-12 max-w-6xl items-center justify-between gap-2 px-3 sm:h-14 sm:px-5 landscape-short:h-11">
+          <span className="font-display shrink-0 whitespace-nowrap text-lg font-extrabold tracking-tight text-[#11171a] sm:text-2xl landscape-short:text-lg">
             Crête &amp; Foulée
           </span>
 
-          <div className="flex shrink-0 items-center gap-2 text-xs sm:gap-3 sm:text-sm">
-            <span className="font-mono-num whitespace-nowrap font-bold text-[#1f5c43]">{state.money} €</span>
-            <span className="hidden text-[#cfd6db] sm:inline" aria-hidden="true">·</span>
-            <span className="font-mono-num inline-flex items-center gap-0.5 whitespace-nowrap font-bold text-[#d9532f] sm:gap-1">
-              <Ticket className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
-              {state.tickets}
-            </span>
+          {/* Inline Navigation Tabs for Desktop & Landscape Phones (replaces bottom bar) */}
+          <nav
+            aria-label="Navigation principale"
+            className="hidden items-center gap-1 rounded-xl bg-[#f1f3f5] p-1 md:flex landscape-short:flex"
+          >
             <button
-              ref={uploadBtnRef}
               type="button"
-              data-testid="hub-glb-upload-button"
-              title="Importer vos 3 modèles .glb (Jog Forward.glb, Walking.glb, Jogging Stumble.glb)"
-              aria-label="Importer modèles 3D .glb"
-              disabled={glbLoading}
-              className={`inline-flex h-9 items-center gap-1 whitespace-nowrap rounded-lg border px-2 text-[11px] font-bold transition disabled:opacity-60 sm:px-2.5 sm:text-xs ${
-                glbStatus.hasCustomModels
-                  ? 'border-emerald-600/40 bg-emerald-700 text-white hover:bg-emerald-600'
-                  : 'border-[#cfd6db] bg-[#f4f5f6] text-[#11171a] hover:bg-[#e7ebee]'
+              onClick={() => setTab('races')}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                tab === 'races'
+                  ? 'bg-white text-[#d9532f] shadow-sm'
+                  : 'text-[#556068] hover:text-[#11171a]'
               }`}
             >
-              <Upload className="h-3.5 w-3.5 shrink-0" />
-              <span className="font-mono-num">
-                {glbLoading ? '…' : glbStatus.hasCustomModels ? `${glbStatus.count}/3 .glb` : '3D .glb'}
-              </span>
+              <Flag className="h-3.5 w-3.5" />
+              Courses
             </button>
+            <button
+              type="button"
+              onClick={() => setTab('shop')}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                tab === 'shop'
+                  ? 'bg-white text-[#d9532f] shadow-sm'
+                  : 'text-[#556068] hover:text-[#11171a]'
+              }`}
+            >
+              <ShoppingBag className="h-3.5 w-3.5" />
+              Boutique
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('profile')}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                tab === 'profile'
+                  ? 'bg-white text-[#d9532f] shadow-sm'
+                  : 'text-[#556068] hover:text-[#11171a]'
+              }`}
+            >
+              <User className="h-3.5 w-3.5" />
+              Athlète
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowDaily(true)}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-bold transition whitespace-nowrap ${
+                rewardReady
+                  ? 'bg-[#1f5c43]/12 text-[#1f5c43] hover:bg-[#1f5c43]/20'
+                  : 'text-[#556068] hover:text-[#11171a]'
+              }`}
+            >
+              <Gift className="h-3.5 w-3.5" />
+              Cadeau
+            </button>
+          </nav>
+
+          <div className="flex shrink-0 items-center gap-2 text-xs sm:gap-2.5 sm:text-sm">
+            <span className="font-mono-num whitespace-nowrap font-bold text-[#1f5c43]">
+              {state.money} €
+            </span>
+            <span className="hidden text-[#cfd6db] sm:inline" aria-hidden="true">
+              ·
+            </span>
+            <span className="font-mono-num inline-flex items-center gap-0.5 whitespace-nowrap font-bold text-[#d9532f]">
+              <Ticket className="h-3.5 w-3.5" />
+              {state.tickets}
+            </span>
             <button
               type="button"
               aria-label={state.muted ? 'Activer le son' : 'Couper le son'}
               onClick={onToggleMute}
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[#2b353c] transition hover:bg-[#f4f5f6] sm:h-10 sm:w-10"
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-[#2b353c] transition hover:bg-[#f4f5f6] sm:h-9 sm:w-9"
             >
               {state.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
             </button>
           </div>
         </div>
-        {glbToast && (
-          <div
-            role="status"
-            className="border-t border-[#dfe4e8] bg-[#11171a] px-4 py-1.5 text-center text-xs font-semibold text-white"
-          >
-            {glbToast}
-          </div>
-        )}
       </header>
 
-      <main className="mx-auto max-w-6xl px-4 pt-5 sm:px-6">
+      <main className="mx-auto max-w-6xl px-3 pt-2.5 sm:px-5 sm:pt-4 landscape-short:pt-2">
         {tab === 'races' && (
-          <div className="space-y-6">
-            {/* Hero next race + daily reward strip */}
-            <div className="grid gap-4 lg:grid-cols-12 items-stretch">
-              <section className="relative flex min-h-[250px] flex-col justify-end overflow-hidden rounded-3xl bg-[#182026] p-5 text-white sm:p-7 lg:col-span-8">
+          <div className="space-y-2.5 landscape-short:space-y-0">
+            {/* Slim 1-line Daily Reward Strip (portrait & desktop; on landscape-short header Cadeau tab highlights it) */}
+            {rewardReady && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#1f5c43]/25 bg-white px-3 py-1.5 landscape-short:hidden">
+                <div className="flex min-w-0 items-center gap-2 text-xs">
+                  <Gift className="h-4 w-4 shrink-0 text-[#d9532f]" />
+                  <span className="truncate font-semibold text-[#11171a]">
+                    Cadeau quotidien prêt · Série {state.dailyReward.streak} j
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowDaily(true)}
+                  className="shrink-0 rounded-lg bg-[#11171a] px-3 py-1 text-xs font-bold text-white transition hover:bg-[#2b353c] whitespace-nowrap"
+                >
+                  Ouvrir
+                </button>
+              </div>
+            )}
+
+            {/* Master-Detail Layout: Stacked compactly in portrait/desktop, Exact-viewport split in landscape-short */}
+            <div className="space-y-2.5 landscape-short:grid landscape-short:h-[calc(100dvh-60px)] landscape-short:grid-cols-12 landscape-short:items-stretch landscape-short:gap-3 landscape-short:space-y-0">
+              {/* Active Race Hero Preview */}
+              <section className="relative flex min-h-[146px] flex-col justify-end overflow-hidden rounded-2xl bg-[#182026] p-3.5 text-white sm:min-h-[192px] sm:p-5 landscape-short:col-span-5 landscape-short:h-full landscape-short:min-h-0 landscape-short:p-3.5">
                 <img
-                  src={GAME_ASSETS[featuredRace.imageKey]}
-                  alt={featuredRace.name}
+                  src={GAME_ASSETS[selectedRace.imageKey]}
+                  alt={selectedRace.name}
                   referrerPolicy="no-referrer"
                   className="absolute inset-0 h-full w-full object-cover"
                 />
                 <div
                   aria-hidden="true"
-                  className="absolute inset-0 bg-gradient-to-t from-[#11171a]/95 via-[#11171a]/62 to-[#11171a]/38"
+                  className="absolute inset-0 bg-gradient-to-t from-[#11171a]/95 via-[#11171a]/65 to-[#11171a]/30"
                 />
-                <div className="relative z-10 flex flex-wrap items-end justify-between gap-4">
-                  <div className="max-w-lg">
-                    <p className="text-xs font-medium text-white/80">
-                      {featuredRace.region} · {featuredRace.distanceKm} km · D+ {featuredRace.elevationGainM} m · D- {featuredRace.elevationLossM} m
+                <div className="relative z-10 flex flex-col justify-between gap-2 sm:flex-row sm:items-end landscape-short:flex-col landscape-short:items-stretch">
+                  <div className="min-w-0 max-w-xl">
+                    <p className="text-[11px] font-medium text-white/80">
+                      {selectedRace.region} · {selectedRace.distanceKm} km · D+ {selectedRace.elevationGainM} m · D- {selectedRace.elevationLossM} m
                     </p>
-                    <h1 className="font-display mt-1 text-4xl font-extrabold leading-none tracking-tight sm:text-5xl">
-                      {featuredRace.name}
+                    <h1 className="font-display mt-0.5 text-3xl font-extrabold leading-none tracking-tight sm:text-4xl landscape-short:text-2xl">
+                      {selectedRace.name}
                     </h1>
-                    <p className="mt-2 text-sm text-white/85">{featuredRace.description}</p>
-                    <div className="mt-2.5 max-w-[260px]">
+                    <p className="mt-1 line-clamp-1 text-xs text-white/80 hidden sm:block landscape-short:block">
+                      {selectedRace.description}
+                    </p>
+                    <div className="mt-1.5 max-w-[230px]">
                       <ElevationProfile
-                        segments={raceProfiles[featuredRace.id] ?? []}
+                        segments={raceProfiles[selectedRace.id] ?? []}
                         variant="hero"
-                        height={28}
+                        height={20}
                       />
                     </div>
-                    <p className="mt-1.5 text-xs text-white/75">
-                      Départ : {computeStartPosition(state.lastRacePosition, featuredRace.botCount + 1)}e ligne
+                    <p className="mt-1 text-[11px] text-white/75">
+                      {selectedRace.dominantTerrains.slice(0, 3).map((t) => TERRAIN_META[t].label).join(' · ')}
                       {' · '}
-                      {featuredRace.botCount + 1} coureurs
+                      Départ {computeStartPosition(state.lastRacePosition, selectedRace.botCount + 1)}e
+                      {selectedBest ? ` · Record ${selectedBest}e` : ''}
                     </p>
                   </div>
 
                   <button
                     type="button"
                     data-start="true"
-                    onClick={() => handleSelectRace(featuredRace)}
-                    className="inline-flex min-h-[48px] items-center gap-2 rounded-xl bg-[#d9532f] px-5 text-sm font-bold text-white shadow-lg transition hover:bg-[#b8401f] whitespace-nowrap shrink-0"
+                    disabled={!selectedAccess.unlocked}
+                    onClick={() => handleLaunchRace(selectedRace)}
+                    className={`inline-flex min-h-[42px] landscape-short:min-h-[38px] shrink-0 items-center justify-center gap-2 rounded-xl px-4 text-sm font-bold shadow-lg transition whitespace-nowrap ${
+                      !selectedAccess.unlocked
+                        ? 'bg-white/15 text-white/60 cursor-not-allowed'
+                        : selectedAccess.canAfford
+                          ? 'bg-[#d9532f] text-white hover:bg-[#b8401f]'
+                          : 'bg-amber-500 text-[#11171a] hover:bg-amber-400'
+                    }`}
                   >
-                    <Play className="h-4 w-4 fill-current" />
-                    Courir {state.freeRacePasses.includes(featuredRace.id) || featuredRace.entryFee === 0 ? '(Gratuit)' : `(${featuredRace.entryFee} €)`}
+                    {!selectedAccess.unlocked ? (
+                      <>
+                        <Lock className="h-4 w-4" />
+                        Verrouillé ({selectedRace.requiredTickets} tkt)
+                      </>
+                    ) : !selectedAccess.canAfford ? (
+                      <>Financer ({selectedRace.entryFee} €)</>
+                    ) : (
+                      <>
+                        <Play className="h-4 w-4 fill-current" />
+                        Courir{' '}
+                        {selectedAccess.hasFreePass || selectedRace.entryFee === 0
+                          ? '(Gratuit)'
+                          : `(${selectedRace.entryFee} €)`}
+                      </>
+                    )}
                   </button>
                 </div>
               </section>
 
-              {/* Daily Reward Card */}
-              <section className="flex flex-col justify-between rounded-3xl border border-[#dfe4e8] bg-white p-5 sm:p-6 lg:col-span-4">
-                <div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-[#d9532f]">
-                      Série {state.dailyReward.streak} jour{state.dailyReward.streak > 1 ? 's' : ''}
-                    </span>
-                    <Gift className={`h-5 w-5 ${rewardReady ? 'text-[#d9532f]' : 'text-[#8c969e]'}`} />
-                  </div>
-                  <h2 className="font-display mt-2 text-3xl font-extrabold tracking-tight text-[#11171a]">
-                    Cadeau quotidien
+              {/* Compact Race Calendar Grid — fits in 1 viewport on portrait, landscape, and desktop */}
+              <section className="flex min-h-0 flex-col landscape-short:col-span-7 landscape-short:h-full">
+                <div className="mb-1.5 flex items-baseline justify-between gap-2 shrink-0">
+                  <h2 className="font-display text-lg font-extrabold tracking-tight text-[#11171a] sm:text-2xl landscape-short:text-base">
+                    Calendrier des courses
                   </h2>
-                  <p className="mt-1.5 text-sm leading-relaxed text-[#556068]">
-                    {rewardReady
-                      ? 'Boîte de gel, sac de jogging ou accès gratuit à une grande course t’attend aujourd’hui.'
-                      : 'Récompense du jour récupérée. Reviens demain pour faire grandir ta série !'}
+                  <p className="text-[11px] text-[#556068]">
+                    Top 10 = prime € + tickets
                   </p>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setShowDaily(true)}
-                  className={`mt-5 min-h-[46px] w-full rounded-xl text-sm font-bold transition ${
-                    rewardReady
-                      ? 'bg-[#11171a] text-white hover:bg-[#2b353c]'
-                      : 'border border-[#d5dce0] bg-[#f8f9fa] text-[#556068]'
-                  }`}
-                >
-                  {rewardReady ? 'Ouvrir mon coffre' : 'Voir ma série'}
-                </button>
+                <div className="grid grid-cols-2 gap-1.5 sm:gap-2.5 md:grid-cols-3 lg:grid-cols-4 landscape-short:grid-cols-3 landscape-short:gap-1.5 landscape-short:overflow-y-auto landscape-short:pr-0.5">
+                  {RACES_CATALOG.map((race) => {
+                    const access = canAccessRace(state, race);
+                    const best = state.bestPositions[race.id];
+                    const isSelected = race.id === selectedRace.id;
+
+                    return (
+                      <button
+                        key={race.id}
+                        type="button"
+                        onClick={() => {
+                          soundEngine.playClick();
+                          setSelectedRaceId(race.id);
+                        }}
+                        className={`group flex flex-col overflow-hidden rounded-xl border bg-white text-left transition ${
+                          isSelected
+                            ? 'border-[#d9532f] ring-2 ring-[#d9532f]/25'
+                            : access.unlocked
+                              ? 'border-[#dfe4e8] hover:border-[#b0bcc4]'
+                              : 'border-[#e5e8eb] opacity-85'
+                        }`}
+                      >
+                        <div className="relative h-12 w-full overflow-hidden bg-[#182026] sm:h-18 landscape-short:h-10">
+                          <img
+                            src={GAME_ASSETS[race.imageKey]}
+                            alt={race.name}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
+                          />
+                          <div
+                            aria-hidden="true"
+                            className="absolute inset-0 bg-gradient-to-t from-black/82 via-black/25 to-transparent"
+                          />
+                          <div className="absolute inset-x-2 bottom-1 flex items-end justify-between gap-1 text-white">
+                            <span className="font-display truncate text-sm font-bold leading-none sm:text-base landscape-short:text-xs">
+                              {race.name}
+                            </span>
+                            {!access.unlocked && <Lock className="h-3 w-3 shrink-0 text-white/90" />}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-1 flex-col justify-between gap-0.5 px-2 py-1.5 sm:p-2 landscape-short:px-1.5 landscape-short:py-1">
+                          <p className="font-mono-num truncate text-[10px] sm:text-[11px] font-semibold text-[#2b353c]">
+                            {race.distanceKm} km · D+{race.elevationGainM}m
+                          </p>
+                          <div className="flex items-center justify-between gap-1 text-[10px] sm:text-[11px]">
+                            <span className="truncate font-bold">
+                              {!access.unlocked ? (
+                                <span className="text-[#d9532f]">{race.requiredTickets} tkt</span>
+                              ) : access.hasFreePass ? (
+                                <span className="text-[#2b6787]">Pass 1×</span>
+                              ) : race.entryFee === 0 ? (
+                                <span className="text-[#1f5c43]">Gratuit</span>
+                              ) : (
+                                <span className="font-mono-num text-[#11171a]">{race.entryFee} €</span>
+                              )}
+                            </span>
+                            <span className="font-mono-num text-[#5e6a72]">
+                              {best ? `${best}e` : `${race.botCount + 1} c.`}
+                            </span>
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
               </section>
             </div>
-
-            {/* Race Calendar */}
-            <section>
-              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="font-display text-3xl font-extrabold tracking-tight text-[#11171a]">
-                  Calendrier des courses
-                </h2>
-                <p className="text-xs text-[#556068]">
-                  Top 10 = prime (€) + tickets (XP)
-                </p>
-              </div>
-
-              <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
-                {RACES_CATALOG.map((race) => {
-                  const access = canAccessRace(state, race);
-                  const best = state.bestPositions[race.id];
-                  const isFlagship = race.id === 'utmb_171k';
-
-                  return (
-                    <article
-                      key={race.id}
-                      className={`flex overflow-hidden rounded-2xl border bg-white transition ${
-                        isFlagship ? 'md:col-span-2 lg:col-span-3 flex-col sm:flex-row' : 'flex-col'
-                      } ${
-                        access.unlocked ? 'border-[#dfe4e8] hover:border-[#b9c3ca]' : 'border-[#e5e8eb] opacity-90'
-                      }`}
-                    >
-                      <div className={`relative overflow-hidden bg-[#182026] ${isFlagship ? 'h-44 sm:h-auto sm:w-2/5 shrink-0' : 'h-36 w-full'}`}>
-                        <img
-                          src={GAME_ASSETS[race.imageKey]}
-                          alt={race.name}
-                          referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
-                        />
-                        <div
-                          aria-hidden="true"
-                          className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent"
-                        />
-                        <div className="absolute inset-x-3 bottom-2.5 flex items-end justify-between text-white">
-                          <div>
-                            <p className="text-[11px] font-medium text-white/80">
-                              {race.region} · {race.prestigeLabel}
-                            </p>
-                            <h3 className={`font-display font-bold leading-none ${isFlagship ? 'text-3xl' : 'text-2xl'}`}>{race.name}</h3>
-                          </div>
-                          {!access.unlocked && <Lock className="h-5 w-5 text-white/90" />}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-1 flex-col justify-between p-4 sm:p-5">
-                        <div className="space-y-1.5 text-xs text-[#556068]">
-                          {isFlagship && (
-                            <p className="mb-2 text-sm text-[#2b353c]">{race.description}</p>
-                          )}
-                          <p className="font-mono-num font-semibold text-[#11171a]">
-                            {race.distanceKm} km · D+ {race.elevationGainM} m · D- {race.elevationLossM} m · ~{race.durationSeconds}s
-                          </p>
-                          <div className="py-1">
-                            <ElevationProfile
-                              segments={raceProfiles[race.id] ?? []}
-                              variant="light"
-                              height={28}
-                            />
-                          </div>
-                          <p>
-                            {race.dominantTerrains.map((t) => TERRAIN_META[t].label).join(' · ')}
-                          </p>
-                          <p>
-                            {race.botCount + 1} coureurs · Record : {best ? `${best}e` : '—'}
-                          </p>
-                        </div>
-
-                        <div className="mt-4 flex items-center justify-between gap-2 border-t border-[#eef1f3] pt-3">
-                          <div className="text-xs">
-                            {access.hasFreePass ? (
-                              <span className="font-bold text-[#2b6787]">Pass gratuit 1×</span>
-                            ) : race.entryFee === 0 ? (
-                              <span className="font-bold text-[#1f5c43]">Gratuit</span>
-                            ) : (
-                              <span className="font-mono-num font-bold text-[#11171a]">{race.entryFee} €</span>
-                            )}
-                            {race.requiredTickets > 0 && !access.unlocked && (
-                              <span className="ml-1.5 text-[#d9532f]">({race.requiredTickets} tkt)</span>
-                            )}
-                          </div>
-
-                          <button
-                            type="button"
-                            disabled={!access.unlocked}
-                            onClick={() => handleSelectRace(race)}
-                            className={`min-h-[38px] rounded-lg px-3.5 text-xs font-bold transition whitespace-nowrap ${
-                              !access.unlocked
-                                ? 'bg-[#e5e8eb] text-[#7a868e] cursor-not-allowed'
-                                : access.canAfford
-                                  ? 'bg-[#11171a] text-white hover:bg-[#d9532f]'
-                                  : 'bg-[#d9532f]/15 text-[#b8401f] hover:bg-[#d9532f]/25'
-                            }`}
-                          >
-                            {!access.unlocked
-                              ? `Verrouillé`
-                              : access.canAfford
-                                ? 'S’inscrire'
-                                : 'Financer'}
-                          </button>
-                        </div>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
           </div>
         )}
 
@@ -382,12 +364,12 @@ export function RaceHub({
         )}
       </main>
 
-      {/* Mobile-first solid bottom tab navigation */}
+      {/* Mobile Portrait Bottom Tab Navigation ONLY (hidden on md+ and landscape-short) */}
       <nav
-        aria-label="Navigation principale"
-        className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#dfe4e8] bg-white pb-safe shadow-[0_-1px_3px_rgba(17,23,26,0.05)]"
+        aria-label="Navigation mobile"
+        className="fixed bottom-0 left-0 right-0 z-30 border-t border-[#dfe4e8] bg-white pb-safe shadow-[0_-1px_3px_rgba(17,23,26,0.05)] md:hidden landscape-short:hidden"
       >
-        <div className="mx-auto grid h-16 max-w-md grid-cols-4 items-center">
+        <div className="mx-auto grid h-14 max-w-md grid-cols-4 items-center">
           <button
             type="button"
             onClick={() => setTab('races')}
@@ -395,7 +377,7 @@ export function RaceHub({
               tab === 'races' ? 'text-[#d9532f]' : 'text-[#5e6a72]'
             }`}
           >
-            <Flag className="h-5 w-5" />
+            <Flag className="h-4 w-4" />
             Courses
           </button>
           <button
@@ -405,7 +387,7 @@ export function RaceHub({
               tab === 'shop' ? 'text-[#d9532f]' : 'text-[#5e6a72]'
             }`}
           >
-            <ShoppingBag className="h-5 w-5" />
+            <ShoppingBag className="h-4 w-4" />
             Boutique
           </button>
           <button
@@ -415,7 +397,7 @@ export function RaceHub({
               tab === 'profile' ? 'text-[#d9532f]' : 'text-[#5e6a72]'
             }`}
           >
-            <User className="h-5 w-5" />
+            <User className="h-4 w-4" />
             Athlète
           </button>
           <button
@@ -425,7 +407,7 @@ export function RaceHub({
               rewardReady ? 'text-[#1f5c43]' : 'text-[#5e6a72]'
             }`}
           >
-            <Gift className="h-5 w-5" />
+            <Gift className="h-4 w-4" />
             Cadeau
           </button>
         </div>

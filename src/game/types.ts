@@ -139,6 +139,9 @@ export interface RaceSegment {
   propRight?: 'tree' | 'rock' | 'chalet' | 'snow' | 'spectator' | 'sign' | null;
 }
 
+export type WeatherMood = 'misty_morning' | 'forest_sun' | 'trail_rain';
+export type WeatherMode = 'auto' | WeatherMood;
+
 export interface LiveRaceHud {
   elapsedSeconds: number;
   durationSeconds: number;
@@ -156,10 +159,12 @@ export interface LiveRaceHud {
   slope: number;
   gradePct: number;
   altitudeM: number;
+  climbedGainM: number;
+  totalGainM: number;
   inMud: boolean;
   overRiver: boolean;
   isWalking: boolean;
-  animState?: 'walk' | 'jog' | 'stumble';
+  animState?: 'walk' | 'jog' | 'stumble' | 'victory';
   boostTimer: number;
   hydrationTimer: number;
   hydrationChargesLeft: number;
@@ -167,6 +172,10 @@ export interface LiveRaceHud {
   powderLeft: number;
   gelLeft: number;
   bumpedFlash: number;
+  weatherMood: WeatherMood;
+  weatherLabel: string;
+  rainIntensity: number; // 0..1
+  slippedFlash: number; // >0 briefly after a wet-ground slip
 }
 
 export interface FinishedRaceOutcome {

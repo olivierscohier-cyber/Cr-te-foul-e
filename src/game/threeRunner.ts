@@ -17,12 +17,15 @@ export interface Runner3DOptions {
   bibText: string;
   isPlayer: boolean;
   longHair: boolean;
+  gender?: 'male' | 'female';
   hatColor?: string | null;
   hasPack: boolean;
   isVestPack?: boolean;
   hasHeadphones?: boolean;
   hasWatch?: boolean;
   buildScale?: number;
+  buildWidthScale?: number;
+  buildDepthScale?: number;
   initialPhaseOffset?: number;
 }
 
@@ -42,6 +45,8 @@ export interface Runner3DRig {
   rightElbow: THREE.Group;
   auraRing: THREE.Mesh | null;
   isGltf?: boolean;
+  gender?: 'male' | 'female';
+  update?: (delta: number, speedKmh: number) => void;
   updateAnimation?: (
     dt: number,
     speedKmh: number,
@@ -51,32 +56,40 @@ export interface Runner3DRig {
     hydroActive: boolean,
   ) => void;
   triggerStumble?: () => void;
-  getAnimState?: () => 'walk' | 'jog' | 'stumble';
+  triggerVictory?: (distanceKm: number, totalDistanceKm: number) => boolean;
+  getAnimState?: () => 'walk' | 'jog' | 'stumble' | 'victory';
   updatePose: (phase: number, walking: boolean, slope: number, boostActive: boolean, hydroActive: boolean) => void;
   dispose: () => void;
 }
 
-function createBibTexture(bibText: string): THREE.CanvasTexture {
+export function createBibTexture(bibText: string, accentHex = '#d9532f'): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 128;
-  c.height = 80;
+  c.width = 256;
+  c.height = 160;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#f8fafc';
-  ctx.fillRect(0, 0, 128, 80);
-  ctx.fillStyle = '#d9532f';
-  ctx.fillRect(0, 0, 128, 18);
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 11px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('TRAIL ALPINE', 64, 13);
-  ctx.fillStyle = '#11171a';
-  ctx.font = 'bold 44px sans-serif';
+  ctx.fillRect(0, 0, 256, 160);
+  // Colored top and bottom sponsor/team bands matching runner's unique palette
+  ctx.fillStyle = accentHex;
+  ctx.fillRect(0, 0, 256, 38);
+  ctx.fillRect(0, 142, 256, 18);
+  // High-contrast label text on header band
+  const col = new THREE.Color(accentHex);
+  const lum = col.r * 0.299 + col.g * 0.587 + col.b * 0.114;
+  ctx.fillStyle = lum > 0.62 ? '#11171a' : '#ffffff';
+  ctx.font = 'bold 20px sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(bibText, 64, 52);
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 3;
-  ctx.strokeRect(2, 2, 124, 76);
+  ctx.fillText('CRÊTE & FOULÉE', 128, 19);
+  // Crisp large race bib number
+  ctx.fillStyle = '#0f172a';
+  ctx.font = '900 84px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(bibText, 128, 92);
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(3, 3, 250, 154);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -156,7 +169,9 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
   const g = getSharedGeoms();
   const root = new THREE.Group();
   const scale = opts.buildScale ?? 1.0;
-  root.scale.setScalar(scale);
+  const widthScale = opts.buildWidthScale ?? 1.0;
+  const depthScale = opts.buildDepthScale ?? 1.0;
+  root.scale.set(scale * widthScale, scale, scale * depthScale);
 
   const localMaterials: THREE.Material[] = [];
   const localGeoms: THREE.BufferGeometry[] = [];
@@ -357,13 +372,20 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     ]);
     const hoseMesh = new THREE.Mesh(trackGeom(new THREE.TubeGeometry(hoseCurve, 10, 0.011, 6, false)), hoseMat);
     torsoPivot.add(hoseMesh);
+
+    const bibTex = createBibTexture(opts.bibText, opts.jerseyColor);
+    localTextures.push(bibTex);
+    const bibMat = trackMat(new THREE.MeshStandardMaterial({ map: bibTex, roughness: 0.68 }));
+    const bibMesh = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(0.21, 0.135)), bibMat);
+    bibMesh.position.set(0, 0.30, 0.16 + packD * 0.52 + 0.008);
+    torsoPivot.add(bibMesh);
   } else {
     // Crisp printed race bib on lower back (facing camera +Z)
-    const bibTex = createBibTexture(opts.bibText);
+    const bibTex = createBibTexture(opts.bibText, opts.jerseyColor);
     localTextures.push(bibTex);
-    const bibMat = trackMat(new THREE.MeshStandardMaterial({ map: bibTex, roughness: 0.72 }));
-    const bibMesh = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(0.20, 0.13)), bibMat);
-    bibMesh.position.set(0, 0.24, 0.132);
+    const bibMat = trackMat(new THREE.MeshStandardMaterial({ map: bibTex, roughness: 0.68 }));
+    const bibMesh = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(0.22, 0.14)), bibMat);
+    bibMesh.position.set(0, 0.27, 0.142);
     torsoPivot.add(bibMesh);
   }
 
@@ -505,9 +527,9 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     hipsPivot.rotation.y = s * 0.12 * stride;
     hipsPivot.rotation.z = -s * 0.04 * stride;
 
-    // Athletic torso forward lean proportional to speed & uphill grade
-    const climbLean = slope > 0 ? slope * 0.22 : slope * 0.12;
-    torsoPivot.rotation.x = -(0.14 * stride + 0.04 + Math.max(-0.08, climbLean));
+    // Pronounced athletic torso forward lean in climbs and subtle braking lean-back in descents
+    const slopeLean = slope >= 0 ? -slope * 0.30 : -slope * 0.24;
+    torsoPivot.rotation.x = THREE.MathUtils.clamp(-(0.11 * stride + 0.03) + slopeLean, -0.44, 0.22);
     torsoPivot.rotation.y = -s * 0.16 * stride;
 
     // Leg swing (facing -Z, so negative X rotation swings thigh forward)
@@ -530,8 +552,8 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
       ponytailPivot.rotation.x = 0.18 + Math.abs(s) * 0.22 * stride;
     }
 
-    // Head stabilizes forward
-    headPivot.rotation.x = Math.max(-0.18, 0.14 * stride + slope * 0.1);
+    // Head stabilizes looking up the trail on climbs and down the trail on descents
+    headPivot.rotation.x = THREE.MathUtils.clamp(0.11 * stride + slope * 0.18, -0.24, 0.30);
 
     // Player aura ring for boost / hydration
     if (auraRing) {
@@ -641,7 +663,9 @@ export function createGltfRunner3D(
   const g = getSharedGeoms();
   const root = new THREE.Group();
   const scale = opts.buildScale ?? 1.0;
-  root.scale.setScalar(scale);
+  const widthScale = opts.buildWidthScale ?? 1.0;
+  const depthScale = opts.buildDepthScale ?? 1.0;
+  root.scale.set(scale * widthScale, scale, scale * depthScale);
 
   const localMaterials: THREE.Material[] = [];
   const localGeoms: THREE.BufferGeometry[] = [];
@@ -786,7 +810,7 @@ export function createGltfRunner3D(
     }
   }
 
-  // Hydration hose OR printed Race Bib mounted on Chest bone
+  // Hydration hose + printed Race Bib mounted on Chest bone (always visible on back)
   if (chestBone) {
     if (opts.hasPack) {
       const hoseMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.3, metalness: 0.1 }));
@@ -797,14 +821,13 @@ export function createGltfRunner3D(
       ]);
       const hose = new THREE.Mesh(trackGeom(new THREE.TubeGeometry(hoseCurve, 10, 0.011, 6, false)), hoseMat);
       chestBone.add(hose);
-    } else {
-      const bibTex = createBibTexture(opts.bibText);
-      localTextures.push(bibTex);
-      const bibMat = trackMat(new THREE.MeshStandardMaterial({ map: bibTex, roughness: 0.72, metalness: 0.0 }));
-      const bibMesh = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(0.20, 0.13)), bibMat);
-      bibMesh.position.set(0, -0.01, 0.132);
-      chestBone.add(bibMesh);
     }
+    const bibTex = createBibTexture(opts.bibText, opts.jerseyColor);
+    localTextures.push(bibTex);
+    const bibMat = trackMat(new THREE.MeshStandardMaterial({ map: bibTex, roughness: 0.68, metalness: 0.0 }));
+    const bibMesh = new THREE.Mesh(trackGeom(new THREE.PlaneGeometry(0.22, 0.14)), bibMat);
+    bibMesh.position.set(0, opts.hasPack ? -0.03 : 0.0, opts.hasPack ? 0.215 : 0.138);
+    chestBone.add(bibMesh);
   }
 
   // GPS Watch on LeftForeArm bone
@@ -867,41 +890,78 @@ export function createGltfRunner3D(
     root.add(auraRing);
   }
 
-  // Setup AnimationMixer with Walk / Run / Idle blending & speed-synced timeScale
+  // Setup AnimationMixer with strict keyword filtering (never leak Victory/Win into locomotion)
   const mixer = new THREE.AnimationMixer(model);
+  const validClips = template.animations.filter((c) => c.tracks.length > 0 && c.duration > 0.01);
+  const isVictoryClip = (c: THREE.AnimationClip) => /victory|win|victoire|celebrat|triumph/i.test(c.name);
+  const locomotionClips = validClips.filter((c) => !isVictoryClip(c));
   const runClip =
-    THREE.AnimationClip.findByName(template.animations, 'Run') ?? template.animations[0] ?? null;
+    locomotionClips.find((c) => /jog|run|sprint|course/i.test(c.name)) ??
+    THREE.AnimationClip.findByName(locomotionClips, 'Run') ??
+    locomotionClips[0] ??
+    null;
   const walkClip =
-    THREE.AnimationClip.findByName(template.animations, 'Walk') ?? null;
+    locomotionClips.find((c) => /walk|marche/i.test(c.name)) ??
+    THREE.AnimationClip.findByName(locomotionClips, 'Walk') ??
+    null;
+  const victoryClip = validClips.find((c) => isVictoryClip(c)) ?? null;
 
   const runAction = runClip ? mixer.clipAction(runClip) : null;
   const walkAction = walkClip ? mixer.clipAction(walkClip) : null;
+  const victoryAction = victoryClip ? mixer.clipAction(victoryClip) : null;
 
   if (runAction) {
+    runAction.reset();
     runAction.setLoop(THREE.LoopRepeat, Infinity);
     runAction.enabled = true;
     runAction.setEffectiveWeight(1);
+    runAction.setEffectiveTimeScale(1);
     runAction.time = (opts.initialPhaseOffset ?? 0) * (runClip?.duration ?? 0.68);
     runAction.play();
   }
   if (walkAction) {
+    walkAction.reset();
     walkAction.setLoop(THREE.LoopRepeat, Infinity);
     walkAction.enabled = true;
     walkAction.setEffectiveWeight(0);
+    walkAction.setEffectiveTimeScale(1);
     walkAction.time = (opts.initialPhaseOffset ?? 0) * (walkClip?.duration ?? 1.08);
     walkAction.play();
   }
+  if (victoryAction) {
+    victoryAction.setLoop(THREE.LoopRepeat, Infinity);
+    victoryAction.enabled = false;
+    victoryAction.setEffectiveWeight(0);
+    victoryAction.stop();
+  }
 
-  // Evaluate initial pose immediately so frame 0 after swap is crisp mid-stride
-  mixer.update(0);
+  // Evaluate initial pose immediately so frame 0 exits T-pose before the race even starts
+  mixer.update(0.016);
 
   let animTime = opts.initialPhaseOffset ?? 0;
   let stumbleTimer = 0;
-  let activeState: 'walk' | 'jog' | 'stumble' = 'jog';
+  let victoryUnlocked = false;
+  let activeState: 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
 
   const triggerStumble = () => {
+    if (victoryUnlocked) return;
     stumbleTimer = 0.85;
     activeState = 'stumble';
+  };
+
+  const triggerVictory = (distanceKm: number, totalDistanceKm: number): boolean => {
+    if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm)) return false;
+    victoryUnlocked = true;
+    stumbleTimer = 0;
+    activeState = 'victory';
+    if (victoryAction) {
+      victoryAction.reset();
+      victoryAction.enabled = true;
+      victoryAction.setEffectiveTimeScale(1);
+      victoryAction.setEffectiveWeight(1);
+      victoryAction.play();
+    }
+    return true;
   };
 
   const updateAnimation = (
@@ -914,6 +974,32 @@ export function createGltfRunner3D(
   ) => {
     animTime += dt;
     if (stumbleTimer > 0) stumbleTimer = Math.max(0, stumbleTimer - dt);
+
+    if (victoryUnlocked) {
+      activeState = 'victory';
+      const blendLerp = Math.min(1, dt * 10.0);
+      if (victoryAction) {
+        if (!victoryAction.isRunning()) victoryAction.play();
+        victoryAction.enabled = true;
+        victoryAction.setEffectiveWeight(THREE.MathUtils.lerp(victoryAction.getEffectiveWeight(), 1.0, blendLerp));
+        if (runAction) runAction.setEffectiveWeight(THREE.MathUtils.lerp(runAction.getEffectiveWeight(), 0, blendLerp));
+        if (walkAction) walkAction.setEffectiveWeight(THREE.MathUtils.lerp(walkAction.getEffectiveWeight(), 0, blendLerp));
+      } else {
+        // Gentle celebratory slow-down pose when fallback mannequin has no victory clip
+        if (runAction) runAction.setEffectiveTimeScale(0.35);
+        if (walkAction) walkAction.setEffectiveTimeScale(0.35);
+      }
+      modelHolder.rotation.x = 0;
+      mixer.update(dt);
+      return;
+    }
+
+    // Strictly forbid Victory during the race even at 0 km/h or 1st place
+    if (victoryAction) {
+      victoryAction.setEffectiveWeight(0);
+      victoryAction.enabled = false;
+      if (victoryAction.isRunning()) victoryAction.stop();
+    }
 
     const isStumbling = stumbleTimer > 0;
     const shouldWalk = !isStumbling && (walking || speedKmh < 6.5);
@@ -933,9 +1019,10 @@ export function createGltfRunner3D(
       runAction.timeScale = THREE.MathUtils.clamp(speedKmh / 11.4, 0.5, 1.9);
     }
 
-    // Subtle body lean matching uphill/downhill grade + stumble impulse on fallback mannequin
+    // Pronounced torso lean forward on climbs (-X) and subtle braking lean-back on descents (+X)
     const stumblePitch = isStumbling ? Math.sin((stumbleTimer / 0.85) * Math.PI) * 0.30 : 0;
-    modelHolder.rotation.x = THREE.MathUtils.clamp(-slope * 0.14, -0.14, 0.16) - stumblePitch;
+    const targetSlopePitch = slope >= 0 ? -slope * 0.26 : -slope * 0.19;
+    modelHolder.rotation.x = THREE.MathUtils.clamp(targetSlopePitch, -0.28, 0.21) - stumblePitch;
 
     mixer.update(dt);
 
@@ -988,8 +1075,11 @@ export function createGltfRunner3D(
     rightElbow: emptyGroup,
     auraRing,
     isGltf: true,
+    update: (delta: number, speedKmh: number) =>
+      updateAnimation(delta, speedKmh, speedKmh < 6.5, 0, false, false),
     updateAnimation,
     triggerStumble,
+    triggerVictory,
     getAnimState: () => activeState,
     updatePose,
     dispose,

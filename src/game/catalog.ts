@@ -386,6 +386,16 @@ export const BOT_FIRST_NAMES = [
 ];
 
 export const BOT_JERSEY_COLORS = [
-  '#264653', '#2a9d8f', '#e76f51', '#457b9d', '#6d597a',
-  '#b56576', '#3a5a40', '#8d5524', '#1d3557', '#bc4749',
+  '#2563eb', // Bleu vif
+  '#39e628', // Vert fluo
+  '#dc2626', // Rouge
+  '#facc15', // Jaune
+  '#9333ea', // Violet
+  '#f97316', // Orange
+  '#06b6d4', // Cyan trail
+  '#ec4899', // Magenta
+  '#10b981', // Émeraude
+  '#1d4ed8', // Bleu roi
+  '#ef4444', // Rouge corail
+  '#84cc16', // Vert citron
 ];

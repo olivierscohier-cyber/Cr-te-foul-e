@@ -7,7 +7,8 @@ import { AD_REWARD_MONEY, getRaceById } from './game/catalog';
 import { applyDailyReward, createInitialSaveState } from './game/rules';
 import { clearSaveState, loadSaveState, persistSaveState } from './game/storage';
 import { soundEngine } from './game/audio';
-import type { DailyRewardGrant, FinishedRaceOutcome, RaceDefinition, SaveState } from './game/types';
+import { sharedGLBRunnerManager } from './game/glbRunnerManager';
+import type { DailyRewardGrant, FinishedRaceOutcome, RaceDefinition, SaveState, Sex } from './game/types';
 
 type Screen = 'splash' | 'setup' | 'hub' | 'race';
 
@@ -25,6 +26,11 @@ export default function App() {
     race: RaceDefinition;
     usedFreePass: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    // Begin preloading the 8 bundled ./models/*.glb assets immediately at app launch (idempotent)
+    void sharedGLBRunnerManager.preloadBundledModels('./models');
+  }, []);
 
   useEffect(() => {
     persistSaveState(save);
@@ -121,6 +127,19 @@ export default function App() {
     setSave((prev) => ({ ...prev, muted: !prev.muted }));
   }, []);
 
+  const handleChangePlayerSex = useCallback((sex: Sex) => {
+    setSave((prev) => {
+      if (!prev.character || prev.character.sex === sex) return prev;
+      return {
+        ...prev,
+        character: {
+          ...prev.character,
+          sex,
+        },
+      };
+    });
+  }, []);
+
   const handleResetCharacter = () => {
     clearSaveState();
     setSave(createInitialSaveState());
@@ -143,6 +162,7 @@ export default function App() {
         state={save}
         usedFreePass={activeRace.usedFreePass}
         onToggleMute={handleToggleMute}
+        onChangePlayerSex={handleChangePlayerSex}
         onFinishRace={handleFinishRace}
         onExitToHub={() => {
           setActiveRace(null);

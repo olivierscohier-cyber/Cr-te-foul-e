@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { GAME_ASSETS } from '../game/assets';
+import { sharedGLBRunnerManager } from '../game/glbRunnerManager';
 
 interface SplashScreenProps {
   onComplete: () => void;
@@ -7,10 +8,42 @@ interface SplashScreenProps {
 
 export function SplashScreen({ onComplete }: SplashScreenProps) {
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      onComplete();
+    let finished = false;
+    let minElapsed = false;
+    let preloadDone = false;
+
+    const tryFinish = () => {
+      if (finished) return;
+      if (minElapsed && preloadDone) {
+        finished = true;
+        onComplete();
+      }
+    };
+
+    // Preload all 8 bundled 3D runner .glb files from ./models/ during the intro screen
+    void sharedGLBRunnerManager.preloadBundledModels('./models').finally(() => {
+      preloadDone = true;
+      tryFinish();
+    });
+
+    const minTimer = window.setTimeout(() => {
+      minElapsed = true;
+      tryFinish();
     }, 2200);
-    return () => window.clearTimeout(timer);
+
+    // Hard cap so slow storage never blocks entry beyond 3.4s
+    const maxTimer = window.setTimeout(() => {
+      if (!finished) {
+        finished = true;
+        onComplete();
+      }
+    }, 3400);
+
+    return () => {
+      finished = true;
+      window.clearTimeout(minTimer);
+      window.clearTimeout(maxTimer);
+    };
   }, [onComplete]);
 
   return (

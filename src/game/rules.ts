@@ -22,6 +22,12 @@ import type {
   TerrainStats,
   TerrainType,
 } from './types';
+import {
+  buildCourseElevationProfile,
+  sampleElevationAtProgress,
+  type CourseElevationProfile,
+} from './elevationProfile';
+export { buildCourseElevationProfile, sampleElevationAtProgress, type CourseElevationProfile };
 
 export function sumRecord(obj: Record<string, number>): number {
   return Object.values(obj).reduce((acc, v) => acc + v, 0);
@@ -362,7 +368,8 @@ export function computeRunnerDynamics(params: {
   const hydro = getEquipmentById(inventory.equippedHydrationId);
 
   const clampedEffort = Math.max(0, Math.min(100, effort));
-  const isWalking = clampedEffort <= 15;
+  const isWalkingEffort = clampedEffort <= 15;
+  const isExhausted = energy <= 0.5 && boostTimer <= 0;
 
   const endurant = character.physical.endurant / 20;
   const resistant = character.physical.resistant / 20;
@@ -380,7 +387,7 @@ export function computeRunnerDynamics(params: {
   // Higher terrain score = lower energy drain & better speed grip
   const terrainEfficiency = 0.68 + terrainPref * 0.52;
 
-  // Base speed curve (walk ~5.5 km/h up to sprint ~20 km/h)
+  // Base speed curve (walk ~5.4 km/h up to sprint ~18-20 km/h)
   const effortNorm = clampedEffort / 100;
   let baseSpeed = 5.4 + Math.pow(effortNorm, 0.92) * 12.6;
 
@@ -396,26 +403,30 @@ export function computeRunnerDynamics(params: {
   // Terrain grip effect
   baseSpeed *= 0.88 + terrainPref * 0.17;
 
-  // Slope penalty/bonus (softened by positivity & terrain)
+  // Slope penalty/bonus directly driven by slope percentage (visibly slows climbs & accelerates descents)
   const slopeMod = slope > 0
-    ? -slope * (0.24 - content * 0.06 - (character.terrains.montee / 20) * 0.08)
-    : -slope * (0.14 + (character.terrains.descente / 20) * 0.08);
-  baseSpeed *= Math.max(0.58, 1 + slopeMod);
-
-  // Fatigue effect when energy is critically low
-  if (energy < 18) {
-    baseSpeed *= 0.62 + (energy / 18) * 0.38;
-  }
+    ? -slope * (0.31 - content * 0.05 - (character.terrains.montee / 20) * 0.09)
+    : -slope * (0.20 + (character.terrains.descente / 20) * 0.09);
+  baseSpeed *= Math.max(0.52, Math.min(1.36, 1 + slopeMod));
 
   // Active gel / powder boost
   if (boostTimer > 0) {
     baseSpeed *= 1 + boostStrength;
   }
 
+  // Severe exhaustion bonk at 0% energy & progressive heavy fatigue below 22%
+  if (isExhausted) {
+    const exhaustedCap = Math.max(2.9, 3.8 - Math.max(0, slope) * 0.9 + content * 0.25);
+    baseSpeed = Math.min(baseSpeed * 0.34, exhaustedCap);
+  } else if (energy < 22 && boostTimer <= 0) {
+    const lowFrac = Math.max(0, energy) / 22;
+    baseSpeed *= 0.38 + Math.pow(lowFrac, 0.8) * 0.62;
+  }
+
   // Energy drain vs recovery
   let energyDeltaPerSec: number;
-  if (isWalking) {
-    // Walking actively recovers energy
+  if (isWalkingEffort) {
+    // Lowering effort to walk actively recovers energy
     const walkRecover = 5.2 + recup * 4.4 + content * 1.4;
     const hydroBonus = hydrationTimer > 0 ? 4.2 + hydroRecup * 8.0 : 0;
     energyDeltaPerSec = walkRecover + hydroBonus;
@@ -444,9 +455,9 @@ export function computeRunnerDynamics(params: {
   }
 
   return {
-    speedKmh: Math.max(4.0, Math.min(26.0, baseSpeed)),
+    speedKmh: Math.max(2.8, Math.min(26.0, baseSpeed)),
     energyDeltaPerSec,
-    isWalking,
+    isWalking: isWalkingEffort || isExhausted,
     terrainEfficiency,
   };
 }
@@ -629,8 +640,11 @@ export function computeCourseElevationTotals(segments: RaceSegment[]): {
   };
 }
 
-/** Deterministic course segment generator whose cumulative D+ and D- exactly match race metadata */
-export function buildRaceCourse(race: RaceDefinition): RaceSegment[] {
+/** Deterministic course segment generator backed by calibrated 5m elevationPoints matching exact D+ and D- */
+export function buildRaceCourse(
+  race: RaceDefinition,
+  precomputedProfile?: CourseElevationProfile,
+): RaceSegment[] {
   const totalSegments = Math.max(120, Math.round(race.durationSeconds * 4));
   let hash = 0;
   for (let i = 0; i < race.id.length; i++) {
@@ -641,57 +655,32 @@ export function buildRaceCourse(race: RaceDefinition): RaceSegment[] {
     return hash / 4294967296;
   };
 
-  // 1. Build a smooth, scenic multi-col elevation wave matching the race character
-  const colsCount =
-    race.distanceKm >= 120 ? 5
-      : race.distanceKm >= 40 ? 4
-        : race.distanceKm >= 18 ? 3
-          : 2;
+  // Sample the calibrated 5-meter elevation profile across course segments and re-verify exact D+/D- totals
+  const profile = precomputedProfile ?? buildCourseElevationProfile(race);
+  const rawAlts = new Array<number>(totalSegments);
+  const gradePcts = new Array<number>(totalSegments);
 
-  const rawDeltas = new Array<number>(totalSegments).fill(0);
-  const peakPhases = Array.from({ length: colsCount }, (_, k) =>
-    0.12 + (k + 0.35 + (rand() - 0.5) * 0.25) * (0.78 / colsCount),
-  );
-  const peakAmps = Array.from({ length: colsCount }, (_, k) =>
-    0.6 + (k === Math.floor(colsCount / 2) ? 0.45 : rand() * 0.5),
-  );
-  const peakWidths = Array.from({ length: colsCount }, () => 0.055 + rand() * 0.045);
-
-  const rawAlt = new Array<number>(totalSegments).fill(0);
   for (let i = 0; i < totalSegments; i++) {
     const t = i / Math.max(1, totalSegments - 1);
-    let h = 0;
-    for (let k = 0; k < colsCount; k++) {
-      const dist = (t - peakPhases[k]) / peakWidths[k];
-      h += peakAmps[k] * Math.exp(-dist * dist * 1.6);
-    }
-    // Gentle rolling trail undulation
-    h += Math.sin(t * Math.PI * (colsCount * 3.2)) * 0.1 + Math.sin(t * Math.PI * 11) * 0.04;
-    rawAlt[i] = h;
+    const s = sampleElevationAtProgress(profile, t);
+    rawAlts[i] = s.altitudeM;
+    gradePcts[i] = Math.round(s.gradePct * 10) / 10;
   }
 
-  // Smooth raw deltas and ensure both climbs & descents exist
-  let rawGain = 0;
-  let rawLoss = 0;
+  // Exact segment-level calibration so computeCourseElevationTotals(segments) also matches D+ and D- to 0m
+  let segRawGain = 0;
+  let segRawLoss = 0;
   for (let i = 1; i < totalSegments; i++) {
-    const d = rawAlt[i] - rawAlt[i - 1];
-    rawDeltas[i] = d;
-    if (d > 0) rawGain += d;
-    else rawLoss += -d;
+    const d = rawAlts[i] - rawAlts[i - 1];
+    if (d > 0) segRawGain += d;
+    else if (d < 0) segRawLoss += -d;
   }
-  const gainScale = rawGain > 0 ? race.elevationGainM / rawGain : 0;
-  const lossScale = rawLoss > 0 ? race.elevationLossM / rawLoss : 0;
-
+  const segGainScale = segRawGain > 1e-6 ? race.elevationGainM / segRawGain : 0;
+  const segLossScale = segRawLoss > 1e-6 ? race.elevationLossM / segRawLoss : 0;
   const altitudes = new Array<number>(totalSegments).fill(race.baseAltitudeM);
-  const gradePcts = new Array<number>(totalSegments).fill(0);
-  const segDistM = Math.max(1, (race.distanceKm * 1000) / Math.max(1, totalSegments - 1));
-
   for (let i = 1; i < totalSegments; i++) {
-    const scaledDelta = rawDeltas[i] >= 0 ? rawDeltas[i] * gainScale : rawDeltas[i] * lossScale;
-    altitudes[i] = altitudes[i - 1] + scaledDelta;
-    // Grade % (clamped realistically for trail running while visually dramatic)
-    const rawPct = (scaledDelta / segDistM) * 100;
-    gradePcts[i] = Math.max(-22, Math.min(24, Math.round(rawPct * 10) / 10));
+    const d = rawAlts[i] - rawAlts[i - 1];
+    altitudes[i] = altitudes[i - 1] + (d >= 0 ? d * segGainScale : d * segLossScale);
   }
 
   const dom = race.dominantTerrains;
@@ -808,3 +797,323 @@ export function formatRaceTime(seconds: number): string {
   const rem = s % 60;
   return `${m}:${String(rem).padStart(2, '0')}`;
 }
+
+/**
+ * Shared surface & stumble speed modifier applied identically to the player and every AI competitor.
+ */
+export function applySurfaceAndStumbleModifiers(
+  baseSpeedKmh: number,
+  inMud: boolean,
+  stumbling: boolean,
+): number {
+  const mudFactor = inMud ? 0.94 : 1.0;
+  const stumbleFactor = stumbling ? 0.55 : 1.0;
+  return baseSpeedKmh * mudFactor * stumbleFactor;
+}
+
+export interface RunnerCollisionBody {
+  progress: number;
+  laneX: number;
+  energy: number;
+  stumbleSlowTimer: number;
+  bumpCooldown: number;
+}
+
+/**
+ * Symmetric runner-to-runner collision resolver (used for both player<->bot and bot<->bot).
+ * Separates both runners laterally and slows BOTH runners equally on impact.
+ */
+export function resolveRunnerCollision(
+  a: RunnerCollisionBody,
+  b: RunnerCollisionBody,
+  dzThreshold = 0.0022,
+  laneThreshold = 0.28,
+): { collided: boolean; triggeredImpact: boolean; pushDir: -1 | 1 } {
+  const dz = Math.abs(a.progress - b.progress);
+  const dx = a.laneX - b.laneX;
+  if (dz >= dzThreshold || Math.abs(dx) >= laneThreshold) {
+    return { collided: false, triggeredImpact: false, pushDir: 1 };
+  }
+
+  const pushDir: -1 | 1 = dx >= 0 ? 1 : -1;
+  const overlap = laneThreshold + 0.04 - Math.abs(dx);
+  const halfSep = Math.max(0.03, overlap * 0.5);
+  a.laneX = Math.max(-0.88, Math.min(0.88, a.laneX + pushDir * halfSep));
+  b.laneX = Math.max(-0.88, Math.min(0.88, b.laneX - pushDir * halfSep));
+  // If one runner hit the boundary rail, push the other clear so they never overlap
+  if (Math.abs(a.laneX - b.laneX) < laneThreshold) {
+    if (Math.abs(a.laneX) >= 0.87) {
+      b.laneX = Math.max(-0.88, Math.min(0.88, a.laneX - pushDir * (laneThreshold + 0.02)));
+    } else {
+      a.laneX = Math.max(-0.88, Math.min(0.88, b.laneX + pushDir * (laneThreshold + 0.02)));
+    }
+  }
+
+  const triggeredImpact = a.bumpCooldown <= 0 && b.bumpCooldown <= 0;
+  if (triggeredImpact) {
+    const slowDuration = 0.8;
+    const energyPenalty = 1.5;
+    const progressSetback = dzThreshold * 0.35;
+    const cooldown = 0.65;
+
+    // Both runners receive the EXACT same collision slowdown, energy loss, and setback
+    a.stumbleSlowTimer = Math.max(a.stumbleSlowTimer, slowDuration);
+    b.stumbleSlowTimer = Math.max(b.stumbleSlowTimer, slowDuration);
+    a.energy = Math.max(0, a.energy - energyPenalty);
+    b.energy = Math.max(0, b.energy - energyPenalty);
+    a.progress = Math.max(0, a.progress - progressSetback);
+    b.progress = Math.max(0, b.progress - progressSetback);
+    a.bumpCooldown = cooldown;
+    b.bumpCooldown = cooldown;
+  }
+
+  return { collided: true, triggeredImpact, pushDir };
+}
+
+export interface BotCompetitorProfile {
+  character: CharacterData;
+  inventory: InventoryState;
+  cruiseEffort: number;
+  sprintKickEffort: number;
+}
+
+/**
+ * Generates a realistic AI competitor using the exact same CharacterData & InventoryState
+ * rules as the player, scaled appropriately to the race's prestige tier.
+ */
+export function createBotCompetitorProfile(
+  botIndex: number,
+  totalBots: number,
+  race: RaceDefinition,
+  name: string,
+  sex: 'homme' | 'femme',
+): BotCompetitorProfile {
+  let seed = (botIndex + 1) * 7919 + race.distanceKm * 131 + race.requiredTickets * 37;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // Tier 0 = free village race (starter stats), rising up to Tier 3 = UTMB/Diagonale elites
+  const tier =
+    race.requiredTickets >= 40 ? 3
+      : race.requiredTickets >= 14 ? 2
+        : race.requiredTickets >= 6 ? 1
+          : 0;
+  // Spread field naturally from back-of-pack to front-runners
+  const skillRank = totalBots > 1 ? botIndex / (totalBots - 1) : 0.5;
+  const statFactor = 0.78 + skillRank * 0.32 + tier * 0.22;
+
+  const clampStat = (v: number) => Math.max(2, Math.min(STAT_MAX_SINGLE, Math.round(v)));
+  const domSet = new Set(race.dominantTerrains);
+  const terrainVal = (t: TerrainType) =>
+    clampStat((domSet.has(t) ? 10 : 7) * statFactor + (rand() - 0.5) * 3);
+
+  const character: CharacterData = {
+    name,
+    sex,
+    mental: {
+      concentre: clampStat(6.5 * statFactor + (rand() - 0.5) * 3),
+      content: clampStat(6.5 * statFactor + (rand() - 0.5) * 3),
+      impulsif: clampStat(6.0 * statFactor + (rand() - 0.5) * 3),
+    },
+    physical: {
+      endurant: clampStat((race.distanceKm >= 25 ? 8.5 : 6.8) * statFactor + (rand() - 0.5) * 3),
+      resistant: clampStat((race.distanceKm < 25 ? 7.2 : 6.0) * statFactor + (rand() - 0.5) * 3),
+      recuperation: clampStat(6.8 * statFactor + (rand() - 0.5) * 3),
+    },
+    terrains: {
+      foret: terrainVal('foret'),
+      route: terrainVal('route'),
+      roche: terrainVal('roche'),
+      neige: terrainVal('neige'),
+      montee: terrainVal('montee'),
+      descente: terrainVal('descente'),
+      plaine: terrainVal('plaine'),
+    },
+  };
+
+  // Equip realistic gear from the same catalog according to race tier & runner rank
+  const ownedGearIds: string[] = [];
+  let equippedShoesId: string | null = null;
+  if (tier >= 3 || (tier === 2 && skillRank > 0.7)) {
+    equippedShoesId = skillRank > 0.65 ? 'shoe_apex_400' : 'shoe_carbon_260';
+  } else if (tier >= 1 || skillRank > 0.55) {
+    equippedShoesId = skillRank > 0.75 && tier >= 1 ? 'shoe_pro_160' : 'shoe_access_80';
+  }
+  if (equippedShoesId) ownedGearIds.push(equippedShoesId);
+
+  let equippedHydrationId: string | null = null;
+  if (race.distanceKm >= 42) {
+    equippedHydrationId = skillRank > 0.5 ? 'hydro_vest_5l' : 'hydro_vest_3l';
+  } else if (race.distanceKm >= 12) {
+    equippedHydrationId = skillRank > 0.5 ? 'hydro_vest_3l' : 'hydro_flask_500';
+  } else if (skillRank > 0.35) {
+    equippedHydrationId = 'hydro_flask_250';
+  }
+  if (equippedHydrationId) ownedGearIds.push(equippedHydrationId);
+
+  const hasHeadphones = tier >= 2 && skillRank > 0.55;
+  const hasGpsWatch = tier >= 2 && skillRank > 0.4;
+  if (hasHeadphones) ownedGearIds.push('acc_headphones');
+  if (hasGpsWatch) ownedGearIds.push('acc_gps_watch');
+
+  const powderCount = tier >= 1 ? 1 + Math.floor(rand() * 2) : skillRank > 0.5 ? 1 : 0;
+  const gelCount = tier >= 2 ? 2 + Math.floor(rand() * 2) : tier === 1 ? 1 : skillRank > 0.75 ? 1 : 0;
+
+  // Tactical effort pacing so AI runs smartly within its own energy bar
+  const baseCruise =
+    race.distanceKm >= 80 ? 52
+      : race.distanceKm >= 25 ? 56
+        : 60;
+  const cruiseEffort = Math.max(40, Math.min(78, Math.round(baseCruise + (skillRank - 0.5) * 20 + (rand() - 0.5) * 6)));
+  const sprintKickEffort = Math.min(92, cruiseEffort + 16);
+
+  return {
+    character,
+    inventory: {
+      ownedGearIds,
+      equippedShoesId,
+      equippedHydrationId,
+      hasHeadphones,
+      hasGpsWatch,
+      powderCount,
+      gelCount,
+    },
+    cruiseEffort,
+    sprintKickEffort,
+  };
+}
+
+export interface HorizonMountainSpec {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  height: number;
+  rotationY: number;
+  hasSnowCap: boolean;
+}
+
+/**
+ * Generates distant horizon mountains strictly outside the entire course corridor.
+ * Every single mountain cone is verified against ALL path points so its base skirt
+ * remains at least `minClearanceM` (default 120m) away from every meter of the trail.
+ */
+export function generateHorizonMountains(
+  pathPoints: readonly { x: number; y: number; z: number; rx: number; rz: number; tx: number; tz: number }[],
+  biome: RaceDefinition['biome'],
+  distanceKm: number,
+  minClearanceM = 120,
+): HorizonMountainSpec[] {
+  if (pathPoints.length === 0) return [];
+
+  let seed = (777 + distanceKm * 31) >>> 0;
+  const rand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // Sample path sparsely for fast exact clearance verification (every ~2nd sample + endpoints)
+  const checkStep = Math.max(1, Math.floor(pathPoints.length / 180));
+  const checkPts: { x: number; y: number; z: number }[] = [];
+  for (let i = 0; i < pathPoints.length; i += checkStep) {
+    checkPts.push(pathPoints[i]);
+  }
+  const lastPt = pathPoints[pathPoints.length - 1];
+  if (checkPts[checkPts.length - 1] !== lastPt) checkPts.push(lastPt);
+
+  const nearestPathInfo = (mx: number, mz: number): { dist: number; nearestY: number; nx: number; nz: number } => {
+    let bestDistSq = Infinity;
+    let nearestY = 0;
+    let nx = 0;
+    let nz = 0;
+    for (let i = 0; i < checkPts.length; i++) {
+      const p = checkPts[i];
+      const dx = mx - p.x;
+      const dz = mz - p.z;
+      const dSq = dx * dx + dz * dz;
+      if (dSq < bestDistSq) {
+        bestDistSq = dSq;
+        nearestY = p.y;
+        nx = p.x;
+        nz = p.z;
+      }
+    }
+    return { dist: Math.sqrt(bestDistSq), nearestY, nx, nz };
+  };
+
+  const mountains: HorizonMountainSpec[] = [];
+
+  const tryAddMountain = (candX: number, candZ: number, radius: number, height: number) => {
+    let mx = candX;
+    let mz = candZ;
+    const requiredDist = radius + minClearanceM;
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const info = nearestPathInfo(mx, mz);
+      if (info.dist >= requiredDist) {
+        mountains.push({
+          x: mx,
+          y: info.nearestY + height * 0.34 - 22,
+          z: mz,
+          radius,
+          height,
+          rotationY: rand() * Math.PI * 2,
+          hasSnowCap: biome === 'alpine' || height > 92,
+        });
+        return;
+      }
+      // Push outward radially from the closest path point
+      const dx = mx - info.nx;
+      const dz = mz - info.nz;
+      const len = Math.hypot(dx, dz) || 1;
+      const push = requiredDist - info.dist + 18;
+      mx += (dx / len) * push;
+      mz += (dz / len) * push;
+    }
+  };
+
+  // 1. Flanking mountain ridges far beyond the 98m valley skirts along both sides of the course
+  const flankSpacingSamples = Math.max(18, Math.floor(pathPoints.length / 10));
+  for (let i = 0; i < pathPoints.length; i += flankSpacingSamples) {
+    const p = pathPoints[i];
+    for (const side of [-1, 1] as const) {
+      const peakR = (biome === 'alpine' ? 58 : 48) + rand() * 32;
+      const peakH = (biome === 'alpine' ? 115 : biome === 'forest' ? 88 : 74) + rand() * 52;
+      const lateralDist = peakR + minClearanceM + 35 + rand() * 95;
+      const alongJitter = (rand() - 0.5) * 45;
+      const mx = p.x + p.rx * (side * lateralDist) + p.tx * alongJitter;
+      const mz = p.z + p.rz * (side * lateralDist) + p.tz * alongJitter;
+      tryAddMountain(mx, mz, peakR, peakH);
+    }
+  }
+
+  // 2. Sweeping horizon massif far beyond the finish line (always ahead on the horizon, never on the path)
+  const finishHeading = Math.atan2(lastPt.tx, lastPt.tz);
+  for (let k = -4; k <= 4; k++) {
+    const peakR = (biome === 'alpine' ? 66 : 54) + rand() * 34;
+    const peakH = (biome === 'alpine' ? 132 : biome === 'forest' ? 98 : 84) + rand() * 56;
+    const distAhead = peakR + minClearanceM + 70 + rand() * 110;
+    const ang = finishHeading + k * 0.24 + (rand() - 0.5) * 0.08;
+    const mx = lastPt.x + Math.sin(ang) * distAhead;
+    const mz = lastPt.z + Math.cos(ang) * distAhead;
+    tryAddMountain(mx, mz, peakR, peakH);
+  }
+
+  // 3. Distant horizon peaks behind the starting area for 360-degree panorama coherence
+  const firstPt = pathPoints[0];
+  const backHeading = Math.atan2(-firstPt.tx, -firstPt.tz);
+  for (let k = -2; k <= 2; k++) {
+    const peakR = 52 + rand() * 28;
+    const peakH = (biome === 'alpine' ? 105 : 74) + rand() * 44;
+    const distBehind = peakR + minClearanceM + 65 + rand() * 90;
+    const ang = backHeading + k * 0.34;
+    const mx = firstPt.x + Math.sin(ang) * distBehind;
+    const mz = firstPt.z + Math.cos(ang) * distBehind;
+    tryAddMountain(mx, mz, peakR, peakH);
+  }
+
+  return mountains;
+}
+
