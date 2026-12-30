@@ -28,8 +28,9 @@ jobs:
 
       - name: Install Capacitor & add Android
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/android@6 @capacitor/cli@6
+          npm install --no-save --legacy-peer-deps @capacitor/core@6 @capacitor/android@6 @capacitor/cli@6 @capacitor/assets@3
           npx cap add android
+          npx capacitor-assets generate --android --iconBackgroundColor '#171c20' --iconBackgroundColorDark '#171c20' --splashBackgroundColor '#171c20' --splashBackgroundColorDark '#171c20'
           npx cap sync android
 
       - name: Set up JDK 17
