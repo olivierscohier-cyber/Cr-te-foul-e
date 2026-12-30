@@ -12,19 +12,21 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install app dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build web app
+        run: bun run build
+
+      - name: Set up Node.js (for Capacitor CLI)
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
 
-      - name: Install app dependencies
-        run: npm ci
-
-      - name: Build web app
-        run: npm run build
-
-      - name: Install Capacitor packages
+      - name: Install Capacitor & add Android
         run: |
           npm install --no-save @capacitor/core@6 @capacitor/android@6 @capacitor/cli@6
           npx cap add android
