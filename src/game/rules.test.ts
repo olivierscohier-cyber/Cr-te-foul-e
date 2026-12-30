@@ -1339,3 +1339,165 @@ test('GLBRunnerManager.preloadBundledModels auto-loads all 8 ./models/*.glb file
   assert.equal(fullMgr.getPreloadState().loadedCount, 8);
 });
 
+test('energy drain is fair and early races (Course du Village & Foulée des Sous-Bois) are welcoming and winnable for a starter runner', async () => {
+  const { createBotCompetitorProfile } = await import('./rules');
+  const starterStats = createDefaultStats();
+  const starterChar = { name: 'Flo', sex: 'homme' as const, ...starterStats };
+  const emptyInv = createInitialSaveState().inventory;
+
+  const village = RACES_CATALOG[0]; // 5 km, 30s
+  const forest = RACES_CATALOG[1]; // 12 km, 45s
+  const utmb = RACES_CATALOG[RACES_CATALOG.length - 1]; // 171 km, 180s
+
+  // 1. First beginner race gives AI bots zero free gear/consumables so a new player races on equal footing
+  const villageBots = Array.from({ length: village.botCount }, (_, i) =>
+    createBotCompetitorProfile(i, village.botCount, village, `Bot${i}`, i % 2 === 0 ? 'femme' : 'homme'),
+  );
+  for (const bot of villageBots) {
+    assert.equal(bot.inventory.equippedShoesId, null, 'Tier 0 village bots must not start with free shoes');
+    assert.equal(bot.inventory.equippedHydrationId, null, 'Tier 0 village bots must not start with free flasks');
+    assert.equal(bot.inventory.powderCount, 0);
+    assert.equal(bot.inventory.gelCount, 0);
+  }
+
+  // 2. Helper simulating a full race under identical shared physics (computeRunnerDynamics)
+  const simulateRace = (
+    race: (typeof RACES_CATALOG)[number],
+    playerEffort: number,
+    playerInv = emptyInv,
+  ) => {
+    const dt = 0.25;
+    const baseProgPerSec = 1 / race.durationSeconds;
+    const domTerrain = race.dominantTerrains[0] ?? 'route';
+    let pProg = 0;
+    let pEnergy = 100;
+    let pTime = 0;
+
+    const bots = Array.from({ length: race.botCount }, (_, i) => {
+      const prof = createBotCompetitorProfile(i, race.botCount, race, `Bot${i}`, i % 2 === 0 ? 'femme' : 'homme');
+      return {
+        prof,
+        prog: 0,
+        energy: 100,
+        effort: prof.cruiseEffort,
+        recovering: false,
+        finishTime: Infinity,
+      };
+    });
+
+    for (let t = 0; t < race.durationSeconds * 2.2; t += dt) {
+      if (pProg < 1) {
+        const dyn = computeRunnerDynamics({
+          character: starterChar,
+          inventory: playerInv,
+          effort: playerEffort,
+          energy: pEnergy,
+          terrain: domTerrain,
+          slope: 0.05,
+          raceDistanceKm: race.distanceKm,
+          boostTimer: 0,
+          boostStrength: 0,
+          hydrationTimer: 0,
+        });
+        pEnergy = Math.max(0, Math.min(100, pEnergy + dyn.energyDeltaPerSec * dt));
+        pProg += baseProgPerSec * (dyn.speedKmh / 12.2) * dt;
+        if (pProg >= 1) pTime = t + dt;
+      }
+
+      for (const b of bots) {
+        if (b.prog >= 1) continue;
+        if (b.energy <= 14) b.recovering = true;
+        else if (b.recovering && b.energy >= 42) b.recovering = false;
+        const targetEff = b.recovering ? 12 : b.prog > 0.84 && b.energy > 28 ? b.prof.sprintKickEffort : b.prof.cruiseEffort;
+        b.effort = targetEff;
+        const bDyn = computeRunnerDynamics({
+          character: b.prof.character,
+          inventory: b.prof.inventory,
+          effort: b.effort,
+          energy: b.energy,
+          terrain: domTerrain,
+          slope: 0.05,
+          raceDistanceKm: race.distanceKm,
+          boostTimer: 0,
+          boostStrength: 0,
+          hydrationTimer: 0,
+        });
+        b.energy = Math.max(0, Math.min(100, b.energy + bDyn.energyDeltaPerSec * dt));
+        b.prog += baseProgPerSec * (bDyn.speedKmh / 12.2) * dt;
+        if (b.prog >= 1) b.finishTime = t + dt;
+      }
+      if (pProg >= 1 && bots.every((b) => b.prog >= 1)) break;
+    }
+
+    const aheadCount = bots.filter((b) => b.finishTime < pTime).length;
+    return { position: aheadCount + 1, endEnergy: pEnergy, finishTime: pTime };
+  };
+
+  // Starter player cruising at 65% effort on Course du Village (5 km) finishes with healthy energy & on the podium!
+  const villageSteady = simulateRace(village, 65);
+  assert.ok(
+    villageSteady.endEnergy >= 25,
+    `Expected starter player at 65% effort on 5km to finish with >=25% energy, got ${villageSteady.endEnergy.toFixed(1)}%`,
+  );
+  assert.ok(
+    villageSteady.position <= 3,
+    `Expected starter player at 65% effort on Course du Village to reach Top 3 podium, got #${villageSteady.position}`,
+  );
+
+  // Starter player cruising at 55% effort on Foulée des Sous-Bois (12 km) finishes without bonking & inside Top 8!
+  const forestSteady = simulateRace(forest, 55);
+  assert.ok(
+    forestSteady.endEnergy >= 15,
+    `Expected starter player at 55% effort on 12km to finish with >=15% energy, got ${forestSteady.endEnergy.toFixed(1)}%`,
+  );
+  assert.ok(
+    forestSteady.position <= 8,
+    `Expected starter player at 55% effort on 12km to finish inside Top 8, got #${forestSteady.position}`,
+  );
+
+  // All-out 100% sprinting still depletes energy before finish so pacing remains meaningful
+  const villageMaxSprint = simulateRace(village, 100);
+  assert.ok(
+    villageMaxSprint.endEnergy < 5,
+    `Holding 100% sprint all race should drain energy near 0% (got ${villageMaxSprint.endEnergy.toFixed(1)}%)`,
+  );
+
+  // Elite UTMB bots remain strong and equipped so career progression stays rewarding
+  const topUtmbBot = createBotCompetitorProfile(utmb.botCount - 1, utmb.botCount, utmb, 'Elite', 'homme');
+  assert.equal(topUtmbBot.inventory.equippedShoesId, 'shoe_apex_400');
+  assert.equal(topUtmbBot.inventory.equippedHydrationId, 'hydro_vest_5l');
+  assert.ok(topUtmbBot.character.physical.endurant >= 14);
+  assert.ok(topUtmbBot.character.terrains.neige >= 16);
+});
+
+test('RACES_CATALOG includes iconic real-world races with unique IDs and smooth ticket unlock progression', () => {
+  assert.ok(RACES_CATALOG.length >= 15, `Expected at least 15 races, got ${RACES_CATALOG.length}`);
+  const ids = new Set(RACES_CATALOG.map((r) => r.id));
+  assert.equal(ids.size, RACES_CATALOG.length, 'Every race ID must be unique');
+
+  const expectedFamous = [
+    'marseille_cassis_20k',
+    'sierre_zinal_31k',
+    'zegama_aizkorri_42k',
+    'marathon_mont_blanc_42k',
+    'templiers_80k',
+    'saintelyon_82k',
+    'ccc_100k',
+    'western_states_161k',
+    'diagonale_165k',
+    'utmb_171k',
+  ];
+  for (const id of expectedFamous) {
+    assert.ok(ids.has(id), `Famous race "${id}" must exist in RACES_CATALOG`);
+  }
+
+  for (let i = 1; i < RACES_CATALOG.length; i++) {
+    assert.ok(
+      RACES_CATALOG[i].requiredTickets >= RACES_CATALOG[i - 1].requiredTickets,
+      `Ticket unlock progression should stay non-decreasing at ${RACES_CATALOG[i].id}`,
+    );
+  }
+});
+
+
+

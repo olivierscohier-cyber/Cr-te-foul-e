@@ -414,43 +414,43 @@ export function computeRunnerDynamics(params: {
     baseSpeed *= 1 + boostStrength;
   }
 
-  // Severe exhaustion bonk at 0% energy & progressive heavy fatigue below 22%
+  // Severe exhaustion bonk at 0% energy & progressive fatigue below 18%
   if (isExhausted) {
     const exhaustedCap = Math.max(2.9, 3.8 - Math.max(0, slope) * 0.9 + content * 0.25);
     baseSpeed = Math.min(baseSpeed * 0.34, exhaustedCap);
-  } else if (energy < 22 && boostTimer <= 0) {
-    const lowFrac = Math.max(0, energy) / 22;
-    baseSpeed *= 0.38 + Math.pow(lowFrac, 0.8) * 0.62;
+  } else if (energy < 18 && boostTimer <= 0) {
+    const lowFrac = Math.max(0, energy) / 18;
+    baseSpeed *= 0.42 + Math.pow(lowFrac, 0.8) * 0.58;
   }
 
-  // Energy drain vs recovery
+  // Energy drain vs recovery (shared identically by player and every AI competitor)
   let energyDeltaPerSec: number;
   if (isWalkingEffort) {
     // Lowering effort to walk actively recovers energy
-    const walkRecover = 5.2 + recup * 4.4 + content * 1.4;
-    const hydroBonus = hydrationTimer > 0 ? 4.2 + hydroRecup * 8.0 : 0;
+    const walkRecover = 6.2 + recup * 4.6 + content * 1.5;
+    const hydroBonus = hydrationTimer > 0 ? 4.4 + hydroRecup * 8.2 : 0;
     energyDeltaPerSec = walkRecover + hydroBonus;
   } else {
-    // Normalized drain proportional to race pace (balanced so 30s-180s feels tactical)
-    const distanceFactor = raceDistanceKm >= 80 ? 0.56 : raceDistanceKm >= 25 ? 0.76 : 1.05;
-    const effortDrain = Math.pow(effortNorm, 1.55) * 9.6 * distanceFactor;
+    // Balanced drain so steady 55-70% racing lasts a full race while all-out 100% sprinting still taxes energy
+    const distanceFactor = raceDistanceKm >= 80 ? 0.42 : raceDistanceKm >= 25 ? 0.54 : 0.62;
+    const effortDrain = Math.pow(effortNorm, 1.85) * 9.2 * distanceFactor;
 
     // Resistant burns slightly more on long steady races, Endurant saves energy
     const enduranceDiscount = 1 - endurant * 0.24 - watchEff * 0.55 - headphoneFocus * 0.22;
     const resistantLongPenalty =
-      raceDistanceKm >= 20 && effortNorm < 0.75 ? 1 + resistant * 0.16 : 1.0;
+      raceDistanceKm >= 20 && effortNorm < 0.75 ? 1 + resistant * 0.14 : 1.0;
 
     // Slope + terrain penalty
-    const slopeDrain = slope > 0 ? 1 + slope * (0.52 - content * 0.15) : Math.max(0.68, 1 + slope * 0.28);
-    const terrainDrain = 1.28 - terrainPref * 0.52;
+    const slopeDrain = slope > 0 ? 1 + slope * (0.44 - content * 0.14) : Math.max(0.70, 1 + slope * 0.26);
+    const terrainDrain = 1.24 - terrainPref * 0.48;
 
     energyDeltaPerSec = -Math.max(
-      0.7,
+      0.45,
       effortDrain * Math.max(0.42, enduranceDiscount) * resistantLongPenalty * slopeDrain * terrainDrain,
     );
 
     if (hydrationTimer > 0) {
-      energyDeltaPerSec += 2.6 + hydroRecup * 5.8 + recup * 1.8;
+      energyDeltaPerSec += 2.8 + hydroRecup * 5.8 + recup * 1.8;
     }
   }
 
@@ -894,33 +894,41 @@ export function createBotCompetitorProfile(
     return seed / 4294967296;
   };
 
-  // Tier 0 = free village race (starter stats), rising up to Tier 3 = UTMB/Diagonale elites
+  // 5 clear progression tiers:
+  // Tier 0 = Course du Village (beginner amateur jog, no free bot gear)
+  // Tier 1 = Foulée des Sous-Bois (approachable regional trail)
+  // Tier 2 = Trail des Crêtes (national competitive field)
+  // Tier 3 = Glaciers / Volcans (strong alpine & ultra runners)
+  // Tier 4 = Diagonale / UTMB (world-class elites)
   const tier =
-    race.requiredTickets >= 40 ? 3
-      : race.requiredTickets >= 14 ? 2
-        : race.requiredTickets >= 6 ? 1
-          : 0;
+    race.requiredTickets >= 40 ? 4
+      : race.requiredTickets >= 14 ? 3
+        : race.requiredTickets >= 6 ? 2
+          : race.requiredTickets >= 1 ? 1
+            : 0;
   // Spread field naturally from back-of-pack to front-runners
   const skillRank = totalBots > 1 ? botIndex / (totalBots - 1) : 0.5;
-  const statFactor = 0.78 + skillRank * 0.32 + tier * 0.22;
+  const tierBase = [0.60, 0.71, 0.88, 1.12, 1.44][tier];
+  const tierSpread = [0.24, 0.26, 0.30, 0.32, 0.34][tier];
+  const statFactor = tierBase + skillRank * tierSpread;
 
   const clampStat = (v: number) => Math.max(2, Math.min(STAT_MAX_SINGLE, Math.round(v)));
   const domSet = new Set(race.dominantTerrains);
   const terrainVal = (t: TerrainType) =>
-    clampStat((domSet.has(t) ? 10 : 7) * statFactor + (rand() - 0.5) * 3);
+    clampStat((domSet.has(t) ? 10 : 7) * statFactor + (rand() - 0.5) * 2.5);
 
   const character: CharacterData = {
     name,
     sex,
     mental: {
-      concentre: clampStat(6.5 * statFactor + (rand() - 0.5) * 3),
-      content: clampStat(6.5 * statFactor + (rand() - 0.5) * 3),
-      impulsif: clampStat(6.0 * statFactor + (rand() - 0.5) * 3),
+      concentre: clampStat(6.5 * statFactor + (rand() - 0.5) * 2.5),
+      content: clampStat(6.5 * statFactor + (rand() - 0.5) * 2.5),
+      impulsif: clampStat(6.0 * statFactor + (rand() - 0.5) * 2.5),
     },
     physical: {
-      endurant: clampStat((race.distanceKm >= 25 ? 8.5 : 6.8) * statFactor + (rand() - 0.5) * 3),
-      resistant: clampStat((race.distanceKm < 25 ? 7.2 : 6.0) * statFactor + (rand() - 0.5) * 3),
-      recuperation: clampStat(6.8 * statFactor + (rand() - 0.5) * 3),
+      endurant: clampStat((race.distanceKm >= 25 ? 8.5 : 6.8) * statFactor + (rand() - 0.5) * 2.5),
+      resistant: clampStat((race.distanceKm < 25 ? 7.0 : 6.0) * statFactor + (rand() - 0.5) * 2.5),
+      recuperation: clampStat(6.8 * statFactor + (rand() - 0.5) * 2.5),
     },
     terrains: {
       foret: terrainVal('foret'),
@@ -934,40 +942,45 @@ export function createBotCompetitorProfile(
   };
 
   // Equip realistic gear from the same catalog according to race tier & runner rank
+  // Tier 0 (first beginner race) gives bots zero free gear so a brand-new player competes on equal footing
   const ownedGearIds: string[] = [];
   let equippedShoesId: string | null = null;
-  if (tier >= 3 || (tier === 2 && skillRank > 0.7)) {
-    equippedShoesId = skillRank > 0.65 ? 'shoe_apex_400' : 'shoe_carbon_260';
-  } else if (tier >= 1 || skillRank > 0.55) {
-    equippedShoesId = skillRank > 0.75 && tier >= 1 ? 'shoe_pro_160' : 'shoe_access_80';
+  if (tier >= 4 || (tier === 3 && skillRank > 0.65)) {
+    equippedShoesId = skillRank > 0.62 ? 'shoe_apex_400' : 'shoe_carbon_260';
+  } else if (tier === 3 || (tier === 2 && skillRank > 0.55)) {
+    equippedShoesId = skillRank > 0.72 && tier >= 2 ? 'shoe_forest_150' : 'shoe_access_80';
+  } else if (tier === 1 && skillRank > 0.80) {
+    equippedShoesId = 'shoe_access_80';
   }
   if (equippedShoesId) ownedGearIds.push(equippedShoesId);
 
   let equippedHydrationId: string | null = null;
-  if (race.distanceKm >= 42) {
+  if (tier >= 3 && race.distanceKm >= 42) {
     equippedHydrationId = skillRank > 0.5 ? 'hydro_vest_5l' : 'hydro_vest_3l';
-  } else if (race.distanceKm >= 12) {
-    equippedHydrationId = skillRank > 0.5 ? 'hydro_vest_3l' : 'hydro_flask_500';
-  } else if (skillRank > 0.35) {
+  } else if (tier >= 2) {
+    equippedHydrationId = skillRank > 0.55 ? 'hydro_vest_3l' : 'hydro_flask_500';
+  } else if (tier === 1 && skillRank > 0.65) {
     equippedHydrationId = 'hydro_flask_250';
   }
   if (equippedHydrationId) ownedGearIds.push(equippedHydrationId);
 
-  const hasHeadphones = tier >= 2 && skillRank > 0.55;
-  const hasGpsWatch = tier >= 2 && skillRank > 0.4;
+  const hasHeadphones = tier >= 3 && skillRank > 0.55;
+  const hasGpsWatch = tier >= 3 && skillRank > 0.45;
   if (hasHeadphones) ownedGearIds.push('acc_headphones');
   if (hasGpsWatch) ownedGearIds.push('acc_gps_watch');
 
-  const powderCount = tier >= 1 ? 1 + Math.floor(rand() * 2) : skillRank > 0.5 ? 1 : 0;
-  const gelCount = tier >= 2 ? 2 + Math.floor(rand() * 2) : tier === 1 ? 1 : skillRank > 0.75 ? 1 : 0;
+  const powderCount = tier >= 3 ? 1 + Math.floor(rand() * 2) : tier === 2 ? 1 : tier === 1 && skillRank > 0.75 ? 1 : 0;
+  const gelCount = tier >= 4 ? 2 + Math.floor(rand() * 2) : tier === 3 ? 1 + Math.floor(rand() * 2) : tier === 2 && skillRank > 0.65 ? 1 : 0;
 
-  // Tactical effort pacing so AI runs smartly within its own energy bar
+  // Tactical effort pacing scaled cleanly by race tier so early races are welcoming and elites push hard
   const baseCruise =
-    race.distanceKm >= 80 ? 52
-      : race.distanceKm >= 25 ? 56
-        : 60;
-  const cruiseEffort = Math.max(40, Math.min(78, Math.round(baseCruise + (skillRank - 0.5) * 20 + (rand() - 0.5) * 6)));
-  const sprintKickEffort = Math.min(92, cruiseEffort + 16);
+    tier === 0 ? 48
+      : tier === 1 ? 52
+        : race.distanceKm >= 80 ? 54
+          : 57;
+  const cruiseSpread = tier <= 1 ? 16 : 20;
+  const cruiseEffort = Math.max(36, Math.min(78, Math.round(baseCruise + (skillRank - 0.5) * cruiseSpread + (rand() - 0.5) * 5)));
+  const sprintKickEffort = Math.min(90, cruiseEffort + (tier <= 1 ? 12 : 16));
 
   return {
     character,

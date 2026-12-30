@@ -18,6 +18,7 @@ import {
   MENTAL_META,
   PHYSICAL_MAX_TOTAL,
   PHYSICAL_META,
+  RACES_CATALOG,
   STARTING_MONEY,
   STAT_MAX_SINGLE,
   TERRAIN_MAX_TOTAL,
@@ -278,7 +279,7 @@ export function CharacterCreation({ onComplete }: CharacterCreationProps) {
                 />
                 <div className="absolute inset-x-0 bottom-0 px-4 pb-3 sm:px-5">
                   <p className="text-[11px] font-semibold tracking-wider text-white/80">
-                    Saison de trail · 6 courses
+                    Saison de trail · {RACES_CATALOG.length} courses
                   </p>
                   <h1 className="font-display text-3xl font-extrabold leading-none tracking-tight text-white sm:text-4xl">
                     Configure ton coureur

@@ -25,9 +25,10 @@ import { AthleteProfile } from './AthleteProfile';
 import { DailyRewardModal } from './DailyRewardModal';
 import { RecoveryModal } from './RecoveryModal';
 import { ElevationProfile } from './ElevationProfile';
-import type { DailyRewardGrant, RaceDefinition, RaceSegment, SaveState } from '../game/types';
+import type { DailyRewardGrant, RaceDefinition, SaveState } from '../game/types';
 
 type HubTab = 'races' | 'shop' | 'profile';
+type RaceFilter = 'all' | 'short' | 'medium' | 'ultra';
 
 interface RaceHubProps {
   state: SaveState;
@@ -55,6 +56,7 @@ export function RaceHub({
     }) ?? RACES_CATALOG[0];
 
   const [tab, setTab] = useState<HubTab>('races');
+  const [raceFilter, setRaceFilter] = useState<RaceFilter>('all');
   const [selectedRaceId, setSelectedRaceId] = useState<string>(defaultFeatured.id);
   const [showDaily, setShowDaily] = useState(false);
   const [recoveryRace, setRecoveryRace] = useState<RaceDefinition | null>(null);
@@ -63,20 +65,20 @@ export function RaceHub({
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }, [tab]);
 
-  const raceProfiles = useMemo(() => {
-    const map: Record<string, RaceSegment[]> = {};
-    for (const r of RACES_CATALOG) {
-      map[r.id] = buildRaceCourse(r);
-    }
-    return map;
-  }, []);
-
   const rewardReady = canClaimDailyReward(state);
 
   const selectedRace =
     RACES_CATALOG.find((r) => r.id === selectedRaceId) ?? defaultFeatured;
+  const selectedRaceSegments = useMemo(() => buildRaceCourse(selectedRace), [selectedRace]);
   const selectedAccess = canAccessRace(state, selectedRace);
   const selectedBest = state.bestPositions[selectedRace.id];
+
+  const filteredRaces = useMemo(() => {
+    if (raceFilter === 'short') return RACES_CATALOG.filter((r) => r.distanceKm <= 35);
+    if (raceFilter === 'medium') return RACES_CATALOG.filter((r) => r.distanceKm > 35 && r.distanceKm < 100);
+    if (raceFilter === 'ultra') return RACES_CATALOG.filter((r) => r.distanceKm >= 100);
+    return RACES_CATALOG;
+  }, [raceFilter]);
 
   const handleLaunchRace = (race: RaceDefinition) => {
     soundEngine.playClick();
@@ -225,7 +227,7 @@ export function RaceHub({
                     </p>
                     <div className="mt-1.5 max-w-[230px]">
                       <ElevationProfile
-                        segments={raceProfiles[selectedRace.id] ?? []}
+                        segments={selectedRaceSegments}
                         variant="hero"
                         height={20}
                       />
@@ -271,19 +273,54 @@ export function RaceHub({
                 </div>
               </section>
 
-              {/* Compact Race Calendar Grid — fits in 1 viewport on portrait, landscape, and desktop */}
+              {/* Compact Race Calendar Grid with segmented distance filter */}
               <section className="flex min-h-0 flex-col landscape-short:col-span-7 landscape-short:h-full">
-                <div className="mb-1.5 flex items-baseline justify-between gap-2 shrink-0">
-                  <h2 className="font-display text-lg font-extrabold tracking-tight text-[#11171a] sm:text-2xl landscape-short:text-base">
-                    Calendrier des courses
-                  </h2>
-                  <p className="text-[11px] text-[#556068]">
-                    Top 10 = prime € + tickets
-                  </p>
+                <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 shrink-0">
+                  <div className="flex items-baseline gap-2">
+                    <h2 className="font-display text-lg font-extrabold tracking-tight text-[#11171a] sm:text-2xl landscape-short:text-base">
+                      Calendrier ({filteredRaces.length})
+                    </h2>
+                    <span className="hidden text-[11px] text-[#556068] sm:inline">
+                      Top 10 = prime € + tickets
+                    </span>
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="Filtrer par distance"
+                    className="inline-flex rounded-lg border border-[#dfe4e8] bg-white p-0.5"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'Toutes' },
+                        { id: 'short', label: '≤ 35 km' },
+                        { id: 'medium', label: '40-90' },
+                        { id: 'ultra', label: '100+' },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={raceFilter === f.id}
+                        onClick={() => {
+                          soundEngine.playClick();
+                          setRaceFilter(f.id);
+                        }}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition whitespace-nowrap ${
+                          raceFilter === f.id
+                            ? 'bg-[#11171a] text-white'
+                            : 'text-[#556068] hover:text-[#11171a]'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-1.5 sm:gap-2.5 md:grid-cols-3 lg:grid-cols-4 landscape-short:grid-cols-3 landscape-short:gap-1.5 landscape-short:overflow-y-auto landscape-short:pr-0.5">
-                  {RACES_CATALOG.map((race) => {
+                  {filteredRaces.map((race) => {
                     const access = canAccessRace(state, race);
                     const best = state.bestPositions[race.id];
                     const isSelected = race.id === selectedRace.id;

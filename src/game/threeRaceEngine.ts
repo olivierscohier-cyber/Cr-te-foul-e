@@ -2809,7 +2809,7 @@ export class ThreeRaceEngine {
         const bSlipRate = computeRainSlipRiskPerSec({
           rainIntensity: this.weatherState.rainWeight,
           speedKmh: b.speedKmh,
-          slope: bSeg.slope,
+          slope: bElev.slopeNorm,
           curveAbs: Math.abs(bSeg.curve),
           lateralSpeedAbs: bLatSpeed,
           shoeBonus: bShoeBonus,
