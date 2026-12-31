@@ -63,6 +63,30 @@ export const TREE_FOLIAGE_WIND_CONFIG: FoliageWindConfig = {
   verticalBob: 0.03,
 };
 
+export const SHRUB_WIND_CONFIG: FoliageWindConfig = {
+  id: 'shrub',
+  minY: 0.02,
+  maxY: 1.35,
+  amplitude: 0.11,
+  frequency: 1.65,
+  gustScale: 0.18,
+  radialWeight: 0.4,
+  maxRadius: 0.9,
+  verticalBob: 0.025,
+};
+
+export const BEACH_FLAG_WIND_CONFIG: FoliageWindConfig = {
+  id: 'beach_flag',
+  minY: 0.35,
+  maxY: 3.15,
+  amplitude: 0.24,
+  frequency: 3.6,
+  gustScale: 0.35,
+  radialWeight: 0.45,
+  maxRadius: 0.85,
+  verticalBob: 0.04,
+};
+
 export function createSharedWindUniforms(): WindUniforms {
   return {
     uTime: { value: 0 },
@@ -82,7 +106,14 @@ export function computeWindStrengthForWeather(
 ): number {
   const rain = Math.max(0, Math.min(1, rainWeight));
   const alt = Math.max(0, Math.min(1, altitudeNorm));
-  const biomeBase = biome === 'alpine' ? 0.98 : biome === 'forest' ? 0.78 : 0.84;
+  const biomeBase =
+    biome === 'alpine'
+      ? 0.98
+      : biome === 'coastal'
+        ? 0.92
+        : biome === 'forest'
+          ? 0.78
+          : 0.84;
   return biomeBase + alt * 0.38 + rain * 0.88;
 }
 

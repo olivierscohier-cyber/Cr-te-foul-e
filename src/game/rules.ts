@@ -331,6 +331,95 @@ export function canAccessRace(
   return { unlocked: true, canAfford: true, hasFreePass };
 }
 
+export const UPHILL_POWER_HIKE_GRADE_PCT = 14;
+export const UPHILL_POWER_HIKE_SPEED_KMH = 7.5;
+
+/**
+ * Determines whether a trail runner naturally transitions to athletic power-hiking (Walking.glb):
+ *  - Voluntary walking effort (<= 15%) or exhaustion
+ *  - Steep wall beyond +14% grade
+ *  - Speed dropping below 7.5 km/h on a real uphill (>= +4%)
+ *  - General low running speed (< 6.5 km/h)
+ */
+export function shouldPowerHike(
+  gradePct: number,
+  speedKmh: number,
+  isWalkingEffort = false,
+): boolean {
+  if (isWalkingEffort) return true;
+  if (gradePct > UPHILL_POWER_HIKE_GRADE_PCT) return true;
+  if (gradePct >= 4 && speedKmh < UPHILL_POWER_HIKE_SPEED_KMH) return true;
+  return speedKmh < 6.5;
+}
+
+export interface DownhillRiskQuery {
+  gradePct: number;
+  speedKmh: number;
+  effort: number; // 0..100
+  terrain: TerrainType;
+  shoeBonus?: number;
+  descentStat?: number; // 0..20
+  resistanceStat?: number; // 0..20
+  rainIntensity?: number; // 0..1
+}
+
+export interface DownhillRiskResult {
+  /** 0..1 visual danger gauge (0 = safe, 0.3..0.64 = caution/orange, >=0.65 = red fall danger) */
+  riskIndex: number;
+  /** Poisson hazard rate per second for triggering triggerStumble() */
+  stumbleRatePerSec: number;
+  /** True when the runner is actively braking/controlling speed on a steep descent */
+  isBraking: boolean;
+  /** Threshold speed (km/h) below which risk stays near-zero */
+  safeSpeedKmh: number;
+}
+
+/**
+ * Computes realistic downhill stumble hazard on steep technical descents (gradePct < -10%):
+ *  - Bombing down at excessive speed rapidly escalates riskIndex & stumble probability.
+ *  - Braking / slowing below safeSpeedKmh keeps risk near zero and triggers heel-braking gravel dust.
+ */
+export function computeDownhillRisk(q: DownhillRiskQuery): DownhillRiskResult {
+  const isBraking = q.gradePct <= -8 && q.effort <= 34 && q.speedKmh >= 5.2;
+  if (q.gradePct >= -10) {
+    return { riskIndex: 0, stumbleRatePerSec: 0, isBraking, safeSpeedKmh: 99 };
+  }
+
+  const steepExcess = Math.max(0, Math.min(1.25, (-q.gradePct - 10) / 12)); // 0 at -10%, 1.0 at -22%
+  const shoeGrip = Math.max(0, Math.min(1.5, q.shoeBonus ?? 0));
+  const descentSkill = Math.max(0, Math.min(1, (q.descentStat ?? 6) / 20));
+  const resistSkill = Math.max(0, Math.min(1, (q.resistanceStat ?? 6) / 20));
+  const rainPenalty = Math.max(0, Math.min(1, q.rainIntensity ?? 0)) * 1.35;
+  const technicalSurfacePenalty =
+    q.terrain === 'roche' || q.terrain === 'neige' ? 0.85 : q.terrain === 'descente' ? 0.35 : 0;
+
+  // Safe controlled descent speed drops as the gradient gets steeper
+  const safeSpeedKmh = Math.max(
+    8.2,
+    13.2 - steepExcess * 3.1 + shoeGrip * 1.45 + descentSkill * 1.65 - rainPenalty - technicalSurfacePenalty,
+  );
+
+  // If the runner slows prudently below safeSpeedKmh, risk drops to near-zero
+  const overspeed = Math.max(0, q.speedKmh - safeSpeedKmh);
+  if (overspeed <= 0.15) {
+    return { riskIndex: 0, stumbleRatePerSec: 0, isBraking, safeSpeedKmh };
+  }
+
+  const rawRisk = (overspeed / 5.4) * (0.52 + steepExcess * 0.68) * (1 - resistSkill * 0.18);
+  const riskIndex = Math.max(0, Math.min(1, rawRisk));
+
+  // Only meaningful stumble rate once clearly over safe speed; scales quadratically into high danger
+  const stumbleRatePerSec =
+    riskIndex < 0.22 ? 0 : Math.min(0.72, Math.pow((riskIndex - 0.16) / 0.84, 1.75) * 0.68);
+
+  return {
+    riskIndex,
+    stumbleRatePerSec,
+    isBraking,
+    safeSpeedKmh,
+  };
+}
+
 /**
  * Pure physics model for speed (km/h) and energy delta (per second).
  */
@@ -340,7 +429,8 @@ export function computeRunnerDynamics(params: {
   effort: number; // 0..100
   energy: number; // 0..100
   terrain: TerrainType;
-  slope: number; // -1..1
+  slope: number; // -1..1 (legacy normalized slope)
+  gradePct?: number; // exact slope % (e.g. +18, -16); derived from slope*15 if omitted
   raceDistanceKm: number;
   boostTimer: number;
   boostStrength: number;
@@ -349,6 +439,7 @@ export function computeRunnerDynamics(params: {
   speedKmh: number;
   energyDeltaPerSec: number;
   isWalking: boolean;
+  isPowerHiking: boolean;
   terrainEfficiency: number;
 } {
   const {
@@ -364,6 +455,7 @@ export function computeRunnerDynamics(params: {
     hydrationTimer,
   } = params;
 
+  const gradePct = params.gradePct ?? slope * 15;
   const shoes = getEquipmentById(inventory.equippedShoesId);
   const hydro = getEquipmentById(inventory.equippedHydrationId);
 
@@ -378,6 +470,8 @@ export function computeRunnerDynamics(params: {
   const content = character.mental.content / 20;
   const impulsif = character.mental.impulsif / 20;
   const terrainPref = (character.terrains[terrain] ?? 0) / 20;
+  const climbSkill = character.terrains.montee / 20;
+  const descentSkill = character.terrains.descente / 20;
 
   const shoeBonus = shoes?.shoeBonus ?? 0;
   const watchEff = inventory.hasGpsWatch ? 0.18 : 0;
@@ -403,11 +497,36 @@ export function computeRunnerDynamics(params: {
   // Terrain grip effect
   baseSpeed *= 0.88 + terrainPref * 0.17;
 
-  // Slope penalty/bonus directly driven by slope percentage (visibly slows climbs & accelerates descents)
-  const slopeMod = slope > 0
-    ? -slope * (0.31 - content * 0.05 - (character.terrains.montee / 20) * 0.09)
-    : -slope * (0.20 + (character.terrains.descente / 20) * 0.09);
-  baseSpeed *= Math.max(0.52, Math.min(1.36, 1 + slopeMod));
+  // Authentic trail slope physics driven by exact gradePct:
+  //  - Steep climbs (+12%..+25%): progressive gravity penalty slows runner naturally into power-hiking (~5-7.5 km/h)
+  //  - Descents (<-4%): gravity naturally accelerates when running freely, while low effort actively brakes for control
+  let slopeFactor = 1.0;
+  if (gradePct > 0) {
+    const gNorm = gradePct / 15; // 1.0 at +15%, 1.67 at +25%
+    const wallExtra = Math.max(0, (gradePct - 12) / 13); // extra gravity drag in steep walls
+    const climbMitigation = content * 0.05 + climbSkill * 0.09;
+    const penalty = gNorm * (0.31 - climbMitigation) + wallExtra * wallExtra * 0.22;
+    slopeFactor = Math.max(0.36, 1 - penalty);
+  } else if (gradePct < -4) {
+    const absG = -gradePct;
+    const downNorm = (absG - 4) / 14; // 0 at -4%, ~1.0 at -18%
+    if (clampedEffort <= 30) {
+      // Active braking / cautious descent control: runner holds back speed cleanly to stay safe
+      const brakeStrength = (30 - clampedEffort) / 30; // 0 at 30%, 1 at 0%
+      const freeBoost = downNorm * (0.14 + descentSkill * 0.06);
+      slopeFactor = Math.max(0.72, 1 + freeBoost * (1 - brakeStrength * 1.15) - brakeStrength * 0.18);
+    } else {
+      // Gravity naturally accelerates free-flowing descents
+      const releaseNorm = Math.min(1, (clampedEffort - 24) / 42);
+      const gravityBoost =
+        (absG / 15) * (0.22 + descentSkill * 0.10) + downNorm * releaseNorm * 0.14;
+      slopeFactor = Math.min(1.48, 1 + gravityBoost);
+    }
+  } else if (gradePct < 0) {
+    const gNorm = -gradePct / 15;
+    slopeFactor = 1 + gNorm * (0.20 + descentSkill * 0.09);
+  }
+  baseSpeed *= slopeFactor;
 
   // Active gel / powder boost
   if (boostTimer > 0) {
@@ -426,22 +545,27 @@ export function computeRunnerDynamics(params: {
   // Energy drain vs recovery (shared identically by player and every AI competitor)
   let energyDeltaPerSec: number;
   if (isWalkingEffort) {
-    // Lowering effort to walk actively recovers energy
-    const walkRecover = 6.2 + recup * 4.6 + content * 1.5;
+    // Lowering effort to walk actively recovers energy (slightly tempered on extreme walls)
+    const wallRecoveryDrag = gradePct > 14 ? Math.max(0.55, 1 - (gradePct - 14) * 0.03) : 1.0;
+    const walkRecover = (6.2 + recup * 4.6 + content * 1.5) * wallRecoveryDrag;
     const hydroBonus = hydrationTimer > 0 ? 4.4 + hydroRecup * 8.2 : 0;
     energyDeltaPerSec = walkRecover + hydroBonus;
   } else {
-    // Balanced drain so steady 55-70% racing lasts a full race while all-out 100% sprinting still taxes energy
+    // Balanced drain so steady 55-70% racing lasts a full race while steep walls & sprints tax endurance
     const distanceFactor = raceDistanceKm >= 80 ? 0.42 : raceDistanceKm >= 25 ? 0.54 : 0.62;
     const effortDrain = Math.pow(effortNorm, 1.85) * 9.2 * distanceFactor;
 
-    // Resistant burns slightly more on long steady races, Endurant saves energy
     const enduranceDiscount = 1 - endurant * 0.24 - watchEff * 0.55 - headphoneFocus * 0.22;
     const resistantLongPenalty =
       raceDistanceKm >= 20 && effortNorm < 0.75 ? 1 + resistant * 0.14 : 1.0;
 
-    // Slope + terrain penalty
-    const slopeDrain = slope > 0 ? 1 + slope * (0.44 - content * 0.14) : Math.max(0.70, 1 + slope * 0.26);
+    // Progressive uphill endurance burn: climbs above +12% burn markedly faster as gradient rises
+    const gNorm = gradePct / 15;
+    const wallBurnExtra = gradePct > 12 ? Math.pow((gradePct - 12) / 12, 1.35) * 0.48 : 0;
+    const slopeDrain =
+      gradePct > 0
+        ? 1 + gNorm * (0.44 - content * 0.14) + wallBurnExtra
+        : Math.max(0.68, 1 + gNorm * 0.26);
     const terrainDrain = 1.24 - terrainPref * 0.48;
 
     energyDeltaPerSec = -Math.max(
@@ -454,10 +578,18 @@ export function computeRunnerDynamics(params: {
     }
   }
 
+  const finalSpeedKmh = Math.max(2.8, Math.min(26.5, baseSpeed));
+  const isPowerHiking =
+    !isWalkingEffort &&
+    !isExhausted &&
+    (gradePct > UPHILL_POWER_HIKE_GRADE_PCT ||
+      (gradePct >= 4 && finalSpeedKmh < UPHILL_POWER_HIKE_SPEED_KMH));
+
   return {
-    speedKmh: Math.max(2.8, Math.min(26.0, baseSpeed)),
+    speedKmh: finalSpeedKmh,
     energyDeltaPerSec,
-    isWalking: isWalkingEffort || isExhausted,
+    isWalking: isWalkingEffort || isExhausted || isPowerHiking,
+    isPowerHiking,
     terrainEfficiency,
   };
 }
@@ -689,7 +821,9 @@ export function buildRaceCourse(
       ? ['route', 'plaine', 'foret']
       : race.biome === 'forest'
         ? ['foret', 'roche', 'plaine', 'montee']
-        : ['roche', 'neige', 'montee', 'descente', 'foret'];
+        : race.biome === 'coastal'
+          ? ['roche', 'route', 'descente', 'montee']
+          : ['roche', 'neige', 'montee', 'descente', 'foret'];
 
   let currentCurve = 0;
   let targetCurve = 0;
@@ -697,9 +831,14 @@ export function buildRaceCourse(
   let sideLeftTerrain = altTerrains[0] ?? 'plaine';
   let sideRightTerrain = altTerrains[1] ?? 'foret';
 
-  // Place scenic river crossings deterministically across valleys/low points
+  // Place scenic river/creek crossings deterministically across valleys/low points
   const riverIndices = new Set<number>();
-  const riverCount = race.biome === 'village' ? 1 : race.distanceKm >= 45 ? 3 : 2;
+  const riverCount =
+    race.biome === 'coastal' || race.biome === 'village'
+      ? 1
+      : race.distanceKm >= 45
+        ? 3
+        : 2;
   for (let r = 0; r < riverCount; r++) {
     const idx = Math.floor(totalSegments * (0.18 + (r * 0.62) / Math.max(1, riverCount) + rand() * 0.08));
     riverIndices.add(Math.max(12, Math.min(totalSegments - 14, idx)));
@@ -742,6 +881,7 @@ export function buildRaceCourse(
     const hasMud =
       !hasRiver &&
       !hasSnowPatch &&
+      race.biome !== 'coastal' &&
       ((race.biome === 'forest' && (activeZoneTerrain === 'foret' || rand() < 0.18)) ||
         (race.biome === 'village' && sideLeftTerrain === 'foret' && rand() < 0.14) ||
         (race.biome === 'alpine' && altFrac < 0.35 && rand() < 0.1));
@@ -754,6 +894,8 @@ export function buildRaceCourse(
         propLeft = r < 0.25 ? 'chalet' : r < 0.68 ? 'tree' : r < 0.85 ? 'spectator' : 'rock';
       } else if (race.biome === 'forest') {
         propLeft = r < 0.72 ? 'tree' : r < 0.88 ? 'rock' : r < 0.96 ? 'spectator' : 'sign';
+      } else if (race.biome === 'coastal') {
+        propLeft = r < 0.44 ? 'rock' : r < 0.78 ? 'tree' : r < 0.92 ? 'spectator' : 'sign';
       } else {
         propLeft = altFrac > 0.68
           ? (r < 0.45 ? 'rock' : r < 0.86 ? 'snow' : 'sign')
@@ -766,6 +908,8 @@ export function buildRaceCourse(
         propRight = r < 0.22 ? 'chalet' : r < 0.65 ? 'tree' : r < 0.82 ? 'spectator' : 'sign';
       } else if (race.biome === 'forest') {
         propRight = r < 0.74 ? 'tree' : r < 0.9 ? 'rock' : 'sign';
+      } else if (race.biome === 'coastal') {
+        propRight = r < 0.5 ? 'rock' : r < 0.84 ? 'tree' : 'sign';
       } else {
         propRight = altFrac > 0.68
           ? (r < 0.46 ? 'rock' : r < 0.88 ? 'snow' : 'spectator')
@@ -807,7 +951,8 @@ export function applySurfaceAndStumbleModifiers(
   stumbling: boolean,
 ): number {
   const mudFactor = inMud ? 0.94 : 1.0;
-  const stumbleFactor = stumbling ? 0.55 : 1.0;
+  // Stumbling drops runner speed by 55% (leaving 45%) while recovering balance
+  const stumbleFactor = stumbling ? 0.45 : 1.0;
   return baseSpeedKmh * mudFactor * stumbleFactor;
 }
 
@@ -1006,11 +1151,13 @@ export interface HorizonMountainSpec {
   height: number;
   rotationY: number;
   hasSnowCap: boolean;
+  depthBand: 'mid' | 'far';
+  ridgeStyle: 'alpine_peak' | 'wooded_hill' | 'coastal_cliff';
 }
 
 /**
- * Generates distant horizon mountains strictly outside the entire course corridor.
- * Every single mountain cone is verified against ALL path points so its base skirt
+ * Generates distant horizon mountains/hills/coastal cliffs strictly outside the entire course corridor.
+ * Every single massif is verified against ALL path points so its base skirt
  * remains at least `minClearanceM` (default 120m) away from every meter of the trail.
  */
 export function generateHorizonMountains(
@@ -1057,8 +1204,21 @@ export function generateHorizonMountains(
   };
 
   const mountains: HorizonMountainSpec[] = [];
+  const defaultStyle: HorizonMountainSpec['ridgeStyle'] =
+    biome === 'coastal'
+      ? 'coastal_cliff'
+      : biome === 'alpine'
+        ? 'alpine_peak'
+        : 'wooded_hill';
 
-  const tryAddMountain = (candX: number, candZ: number, radius: number, height: number) => {
+  const tryAddMountain = (
+    candX: number,
+    candZ: number,
+    radius: number,
+    height: number,
+    depthBand: 'mid' | 'far',
+    ridgeStyle: HorizonMountainSpec['ridgeStyle'] = defaultStyle,
+  ) => {
     let mx = candX;
     let mz = candZ;
     const requiredDist = radius + minClearanceM;
@@ -1066,14 +1226,21 @@ export function generateHorizonMountains(
     for (let attempt = 0; attempt < 6; attempt++) {
       const info = nearestPathInfo(mx, mz);
       if (info.dist >= requiredDist) {
+        const yOffset =
+          ridgeStyle === 'coastal_cliff'
+            ? info.nearestY + height * 0.24 - 28
+            : info.nearestY + height * 0.34 - 22;
         mountains.push({
           x: mx,
-          y: info.nearestY + height * 0.34 - 22,
+          y: yOffset,
           z: mz,
           radius,
           height,
           rotationY: rand() * Math.PI * 2,
-          hasSnowCap: biome === 'alpine' || height > 92,
+          hasSnowCap:
+            ridgeStyle === 'alpine_peak' && (biome === 'alpine' || (depthBand === 'far' && height > 102)),
+          depthBand,
+          ridgeStyle,
         });
         return;
       }
@@ -1087,46 +1254,178 @@ export function generateHorizonMountains(
     }
   };
 
-  // 1. Flanking mountain ridges far beyond the 98m valley skirts along both sides of the course
-  const flankSpacingSamples = Math.max(18, Math.floor(pathPoints.length / 10));
+  // 1. Flanking ridges & distant background ranges along both sides of the course
+  const flankSpacingSamples = Math.max(16, Math.floor(pathPoints.length / 11));
   for (let i = 0; i < pathPoints.length; i += flankSpacingSamples) {
     const p = pathPoints[i];
     for (const side of [-1, 1] as const) {
-      const peakR = (biome === 'alpine' ? 58 : 48) + rand() * 32;
-      const peakH = (biome === 'alpine' ? 115 : biome === 'forest' ? 88 : 74) + rand() * 52;
-      const lateralDist = peakR + minClearanceM + 35 + rand() * 95;
+      // On coastal Calanques courses, keep the left sea vista more open with distant limestone headlands
+      if (biome === 'coastal' && side === -1 && i % (flankSpacingSamples * 2) === 0) {
+        const headlandR = 68 + rand() * 34;
+        const headlandH = 62 + rand() * 34;
+        const seaDist = headlandR + minClearanceM + 190 + rand() * 140;
+        const mx = p.x + p.rx * (-seaDist) + p.tx * ((rand() - 0.5) * 60);
+        const mz = p.z + p.rz * (-seaDist) + p.tz * ((rand() - 0.5) * 60);
+        tryAddMountain(mx, mz, headlandR, headlandH, 'far', 'coastal_cliff');
+        continue;
+      }
+
+      // Mid-ground foothills / limestone massifs
+      const peakR = (biome === 'alpine' ? 62 : biome === 'coastal' ? 58 : 54) + rand() * 32;
+      const peakH =
+        (biome === 'alpine' ? 122 : biome === 'coastal' ? 92 : biome === 'forest' ? 86 : 74) + rand() * 48;
+      const lateralDist = peakR + minClearanceM + 38 + rand() * 88;
       const alongJitter = (rand() - 0.5) * 45;
       const mx = p.x + p.rx * (side * lateralDist) + p.tx * alongJitter;
       const mz = p.z + p.rz * (side * lateralDist) + p.tz * alongJitter;
-      tryAddMountain(mx, mz, peakR, peakH);
+      tryAddMountain(mx, mz, peakR, peakH, 'mid', defaultStyle);
+
+      // Far atmospheric horizon peaks behind the mid-ground ridge for deep alpine/valley parallax
+      if (biome !== 'coastal' || side === 1) {
+        const farR = (biome === 'alpine' ? 96 : 84) + rand() * 44;
+        const farH =
+          (biome === 'alpine' ? 185 : biome === 'coastal' ? 126 : biome === 'forest' ? 132 : 114) + rand() * 68;
+        const farDist = farR + minClearanceM + 175 + rand() * 145;
+        const farX = p.x + p.rx * (side * farDist) + p.tx * ((rand() - 0.5) * 75);
+        const farZ = p.z + p.rz * (side * farDist) + p.tz * ((rand() - 0.5) * 75);
+        const farStyle: HorizonMountainSpec['ridgeStyle'] =
+          biome === 'coastal' ? 'coastal_cliff' : biome === 'forest' && rand() < 0.45 ? 'wooded_hill' : 'alpine_peak';
+        tryAddMountain(farX, farZ, farR, farH, 'far', farStyle);
+      }
     }
   }
 
-  // 2. Sweeping horizon massif far beyond the finish line (always ahead on the horizon, never on the path)
+  // 2. Sweeping twin-layer horizon massif far beyond the finish line (always ahead on the horizon)
   const finishHeading = Math.atan2(lastPt.tx, lastPt.tz);
-  for (let k = -4; k <= 4; k++) {
-    const peakR = (biome === 'alpine' ? 66 : 54) + rand() * 34;
-    const peakH = (biome === 'alpine' ? 132 : biome === 'forest' ? 98 : 84) + rand() * 56;
-    const distAhead = peakR + minClearanceM + 70 + rand() * 110;
-    const ang = finishHeading + k * 0.24 + (rand() - 0.5) * 0.08;
+  for (let k = -5; k <= 5; k++) {
+    const isFar = Math.abs(k) % 2 === 1;
+    const peakR = (biome === 'alpine' ? (isFar ? 96 : 68) : isFar ? 84 : 58) + rand() * 34;
+    const peakH =
+      (biome === 'alpine' ? (isFar ? 195 : 138) : biome === 'coastal' ? (isFar ? 115 : 86) : isFar ? 136 : 96) +
+      rand() * 58;
+    const distAhead = peakR + minClearanceM + (isFar ? 180 : 75) + rand() * 110;
+    const ang = finishHeading + k * 0.21 + (rand() - 0.5) * 0.07;
     const mx = lastPt.x + Math.sin(ang) * distAhead;
     const mz = lastPt.z + Math.cos(ang) * distAhead;
-    tryAddMountain(mx, mz, peakR, peakH);
+    const aheadStyle: HorizonMountainSpec['ridgeStyle'] =
+      biome === 'coastal'
+        ? 'coastal_cliff'
+        : isFar && biome !== 'forest'
+          ? 'alpine_peak'
+          : defaultStyle;
+    tryAddMountain(mx, mz, peakR, peakH, isFar ? 'far' : 'mid', aheadStyle);
   }
 
   // 3. Distant horizon peaks behind the starting area for 360-degree panorama coherence
   const firstPt = pathPoints[0];
   const backHeading = Math.atan2(-firstPt.tx, -firstPt.tz);
   for (let k = -2; k <= 2; k++) {
-    const peakR = 52 + rand() * 28;
-    const peakH = (biome === 'alpine' ? 105 : 74) + rand() * 44;
-    const distBehind = peakR + minClearanceM + 65 + rand() * 90;
+    const peakR = 56 + rand() * 28;
+    const peakH = (biome === 'alpine' ? 112 : biome === 'coastal' ? 78 : 76) + rand() * 44;
+    const distBehind = peakR + minClearanceM + 68 + rand() * 90;
     const ang = backHeading + k * 0.34;
     const mx = firstPt.x + Math.sin(ang) * distBehind;
     const mz = firstPt.z + Math.cos(ang) * distBehind;
-    tryAddMountain(mx, mz, peakR, peakH);
+    tryAddMountain(mx, mz, peakR, peakH, 'far', defaultStyle);
   }
 
   return mountains;
 }
+
+// =========================================================================
+// Unified World-Space Trail Obstacle Collision & Post-Finish Deceleration
+// =========================================================================
+
+export const RUNNER_OBSTACLE_RADIUS_M = 0.5;
+export const OBSTACLE_STUMBLE_SLOW_SECONDS = 1.5;
+export const OBSTACLE_IMMUNITY_SECONDS = 2.5;
+export const POST_FINISH_COAST_DISTANCE_M = 17.5;
+
+export interface WorldObstacleCollider {
+  x: number;
+  z: number;
+  radius: number;
+  kind: 'log' | 'rock' | 'root';
+}
+
+/**
+ * Exact world-space XZ collision check shared identically by the player (`playerGroup.position.x/z`)
+ * and every AI competitor (`botGroup.position.x/z`) with a ~0.5m runner collision radius.
+ */
+export function checkRunnerObstacleCollision(
+  runnerX: number,
+  runnerZ: number,
+  obstacle: Pick<WorldObstacleCollider, 'x' | 'z' | 'radius'>,
+  runnerRadius = RUNNER_OBSTACLE_RADIUS_M,
+): boolean {
+  const dx = runnerX - obstacle.x;
+  const dz = runnerZ - obstacle.z;
+  const hitDist = runnerRadius + obstacle.radius;
+  return dx * dx + dz * dz <= hitDist * hitDist;
+}
+
+/**
+ * Scans trail obstacles in world XZ space and returns the first obstacle colliding with the runner.
+ */
+export function findCollidingObstacle<T extends WorldObstacleCollider>(
+  runnerX: number,
+  runnerZ: number,
+  obstacles: readonly T[],
+  runnerRadius = RUNNER_OBSTACLE_RADIUS_M,
+): T | null {
+  for (let i = 0; i < obstacles.length; i++) {
+    if (checkRunnerObstacleCollision(runnerX, runnerZ, obstacles[i], runnerRadius)) {
+      return obstacles[i];
+    }
+  }
+  return null;
+}
+
+/**
+ * Smooth post-finish deceleration over 15–20 meters (default 17.5m) after crossing the finish arch.
+ * Uses kinematic braking (`v² = v0² * (1 - d / D)`) so the runner naturally slows from race pace
+ * to a jog, then a walk, then a complete halt without snapping or freezing abruptly.
+ */
+export function stepPostFinishDeceleration(params: {
+  initialSpeedKmh: number;
+  coastedM: number;
+  targetCoastM?: number;
+  dt: number;
+}): {
+  speedKmh: number;
+  coastedM: number;
+  stepDistM: number;
+  stopped: boolean;
+} {
+  const targetCoastM = Math.max(15, Math.min(20, params.targetCoastM ?? POST_FINISH_COAST_DISTANCE_M));
+  const v0Kmh = Math.max(6, params.initialSpeedKmh);
+  const clampedCoast = Math.max(0, Math.min(targetCoastM, params.coastedM));
+  const remainingFrac = Math.max(0, 1 - clampedCoast / targetCoastM);
+
+  if (remainingFrac <= 0.002) {
+    return {
+      speedKmh: 0,
+      coastedM: targetCoastM,
+      stepDistM: 0,
+      stopped: true,
+    };
+  }
+
+  // Smooth kinematic deceleration curve: v(s) = v0 * sqrt(remainingFrac)
+  const currentSpeedKmh = v0Kmh * Math.sqrt(remainingFrac);
+  const speedMps = currentSpeedKmh / 3.6;
+  const rawStepM = Math.max(0.015, speedMps * Math.max(0, params.dt));
+  const nextCoastedM = Math.min(targetCoastM, clampedCoast + rawStepM);
+  const stepDistM = nextCoastedM - clampedCoast;
+  const nextRem = Math.max(0, 1 - nextCoastedM / targetCoastM);
+  const stopped = nextRem <= 0.002;
+
+  return {
+    speedKmh: stopped ? 0 : v0Kmh * Math.sqrt(nextRem),
+    coastedM: nextCoastedM,
+    stepDistM,
+    stopped,
+  };
+}
+
 

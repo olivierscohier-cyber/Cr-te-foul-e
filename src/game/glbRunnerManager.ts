@@ -1,8 +1,14 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
-import { createBibTexture, type Runner3DOptions, type Runner3DRig } from './threeRunner';
+import {
+  CROSSFADE_DURATION_SEC,
+  createBibTexture,
+  type Runner3DOptions,
+  type Runner3DRig,
+} from './threeRunner';
 
+export { CROSSFADE_DURATION_SEC };
 export type GLBAnimRole = 'jog' | 'walk' | 'stumble' | 'victory';
 export type RunnerAnimState = 'walk' | 'jog' | 'stumble' | 'victory';
 export type GLBGender = 'male' | 'female';
@@ -1291,42 +1297,79 @@ export class GLBRunnerManager {
     }
 
     let activeState: RunnerAnimState = 'jog';
+    let currentAction: THREE.AnimationAction | null = actions.jog ?? actions.walk ?? null;
     let stumbleTimer = 0;
-    let victoryUnlocked = false;
-    const stumbleDuration = stumbleClip ? Math.min(2.2, Math.max(0.75, stumbleClip.duration)) : STUMBLE_DEFAULT_DURATION_S;
+    let hasWon = false;
+    const stumbleDuration = stumbleClip ? Math.min(2.2, Math.max(1.5, stumbleClip.duration)) : 1.5;
     let animTime = phaseOffset;
+    let smoothedCurveLean = 0;
+    const crossFadeSec = 0.35;
+
+    const transitionAction = (
+      nextAction: THREE.AnimationAction | null,
+      duration = crossFadeSec,
+      warp = true,
+      forceReset = false,
+    ) => {
+      if (!nextAction) return;
+      if (nextAction === currentAction && !forceReset) {
+        if (!nextAction.isRunning()) nextAction.play();
+        nextAction.enabled = true;
+        return;
+      }
+      if (forceReset || !nextAction.isRunning()) {
+        nextAction.reset();
+      }
+      nextAction.enabled = true;
+      nextAction.setEffectiveWeight(1.0);
+      nextAction.play();
+      if (currentAction && currentAction !== nextAction) {
+        nextAction.crossFadeFrom(currentAction, duration, warp);
+      }
+      currentAction = nextAction;
+    };
 
     const triggerStumble = () => {
-      if (victoryUnlocked) return;
+      if (hasWon) return;
       stumbleTimer = stumbleDuration;
       activeState = 'stumble';
       if (actions.stumble) {
-        actions.stumble.reset();
-        actions.stumble.enabled = true;
         actions.stumble.setEffectiveTimeScale(1.0);
-        actions.stumble.setEffectiveWeight(1.0);
-        actions.stumble.play();
+        transitionAction(actions.stumble, crossFadeSec * 0.7, false, true);
       }
     };
 
-    const triggerVictory = (distanceKm: number, totalDistanceKm: number): boolean => {
-      if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm)) {
+    const setHasWon = (won: boolean) => {
+      hasWon = won;
+      if (won) {
+        stumbleTimer = 0;
+        activeState = 'victory';
+        if (actions.stumble && currentAction !== actions.stumble) {
+          actions.stumble.setEffectiveWeight(0);
+          actions.stumble.stop();
+        }
+        if (actions.victory) {
+          actions.victory.setLoop(THREE.LoopRepeat, Infinity);
+          actions.victory.setEffectiveTimeScale(1.0);
+          transitionAction(actions.victory, crossFadeSec, false, true);
+        } else {
+          if (actions.jog) {
+            actions.jog.setEffectiveWeight(0);
+            actions.jog.stop();
+          }
+          if (actions.walk) {
+            actions.walk.setEffectiveWeight(0);
+            actions.walk.stop();
+          }
+        }
+      }
+    };
+
+    const triggerVictory = (distanceKm: number, totalDistanceKm: number, rank = 1): boolean => {
+      if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm && rank === 1)) {
         return false;
       }
-      victoryUnlocked = true;
-      stumbleTimer = 0;
-      activeState = 'victory';
-      if (actions.stumble) {
-        actions.stumble.setEffectiveWeight(0);
-        actions.stumble.stop();
-      }
-      if (actions.victory) {
-        actions.victory.reset();
-        actions.victory.enabled = true;
-        actions.victory.setEffectiveTimeScale(1.0);
-        actions.victory.setEffectiveWeight(1.0);
-        actions.victory.play();
-      }
+      setHasWon(true);
       return true;
     };
 
@@ -1345,33 +1388,40 @@ export class GLBRunnerManager {
     const updateAnimation = (
       dt: number,
       speedKmh: number,
-      _walking = false,
+      walking = false,
       slope = 0,
       boostActive = false,
       hydroActive = false,
+      curveLean = 0,
     ) => {
       const safeDt = Math.max(0, dt);
       animTime += safeDt;
 
-      if (victoryUnlocked) {
+      if (hasWon) {
+        // Strictly lock Victory animation once won: NEVER return to walk or jog, keep mixer advancing!
         activeState = 'victory';
-        const wLerp = Math.min(1, safeDt * 10.0);
         if (actions.victory) {
+          actions.victory.setLoop(THREE.LoopRepeat, Infinity);
+          if (currentAction !== actions.victory) {
+            transitionAction(actions.victory, crossFadeSec, false, true);
+          }
           if (!actions.victory.isRunning()) actions.victory.play();
           actions.victory.enabled = true;
-          actions.victory.setEffectiveWeight(THREE.MathUtils.lerp(actions.victory.getEffectiveWeight(), 1.0, wLerp));
           actions.victory.setEffectiveTimeScale(1.0);
-          if (actions.jog) actions.jog.setEffectiveWeight(THREE.MathUtils.lerp(actions.jog.getEffectiveWeight(), 0, wLerp));
-          if (actions.walk) actions.walk.setEffectiveWeight(THREE.MathUtils.lerp(actions.walk.getEffectiveWeight(), 0, wLerp));
-          if (actions.stumble) {
-            actions.stumble.setEffectiveWeight(0);
-            actions.stumble.stop();
-          }
         } else {
           if (actions.jog) actions.jog.setEffectiveTimeScale(0.35);
           if (actions.walk) actions.walk.setEffectiveTimeScale(0.35);
         }
+        if (auraRing) {
+          const mat = auraRing.material as THREE.MeshStandardMaterial;
+          mat.color.setHex(0xfbbf24);
+          mat.emissive.setHex(0xfbbf24);
+          mat.opacity = 0.72 + Math.sin(animTime * 6.0) * 0.18;
+          auraRing.visible = true;
+        }
         holder.rotation.x = 0;
+        smoothedCurveLean *= safeDt > 0 ? Math.exp(-8 * safeDt) : 0;
+        holder.rotation.z = smoothedCurveLean;
         mixer.update(safeDt);
         syncDorsalKitToSpine();
         return;
@@ -1388,38 +1438,39 @@ export class GLBRunnerManager {
       }
 
       const isStumbling = stumbleTimer > 0;
-      const shouldWalk = !isStumbling && speedKmh < WALK_TO_JOG_SPEED_KMH;
+      const shouldWalk = !isStumbling && (walking || speedKmh < WALK_TO_JOG_SPEED_KMH);
       activeState = isStumbling ? 'stumble' : shouldWalk ? 'walk' : 'jog';
 
-      const wLerp = Math.min(1, safeDt * (isStumbling ? 16.0 : 8.5));
-      const targetStumble = isStumbling && actions.stumble ? 1.0 : 0.0;
-      const targetWalk = !isStumbling && shouldWalk && actions.walk ? 1.0 : 0.0;
-      const targetJog = Math.max(0, 1.0 - targetStumble - targetWalk);
-
       if (actions.jog) {
-        if (!actions.jog.isRunning()) actions.jog.play();
-        actions.jog.enabled = true;
-        actions.jog.setEffectiveWeight(THREE.MathUtils.lerp(actions.jog.getEffectiveWeight(), targetJog, wLerp));
         actions.jog.setEffectiveTimeScale(THREE.MathUtils.clamp(speedKmh / 11.4, 0.62, 1.9));
       }
       if (actions.walk) {
-        if (!actions.walk.isRunning()) actions.walk.play();
-        actions.walk.enabled = true;
-        actions.walk.setEffectiveWeight(THREE.MathUtils.lerp(actions.walk.getEffectiveWeight(), targetWalk, wLerp));
-        actions.walk.setEffectiveTimeScale(THREE.MathUtils.clamp(speedKmh / 5.2, 0.55, 1.45));
+        actions.walk.setEffectiveTimeScale(THREE.MathUtils.clamp(speedKmh / 5.2, 0.55, 1.52));
       }
-      if (actions.stumble) {
-        const wStum = THREE.MathUtils.lerp(actions.stumble.getEffectiveWeight(), targetStumble, wLerp);
-        actions.stumble.setEffectiveWeight(wStum);
-        if (!isStumbling && wStum < 0.02) {
-          actions.stumble.stop();
-        }
+
+      // Smooth 0.35s crossFadeFrom transitions across jog <-> walk <-> stumble
+      const desiredAction =
+        isStumbling && actions.stumble
+          ? actions.stumble
+          : shouldWalk
+            ? (actions.walk ?? actions.jog)
+            : (actions.jog ?? actions.walk);
+      if (desiredAction && desiredAction !== currentAction) {
+        transitionAction(desiredAction, crossFadeSec, !isStumbling, false);
       }
 
       const fallbackStumblePitch =
         isStumbling && !actions.stumble ? Math.sin((stumbleTimer / stumbleDuration) * Math.PI) * 0.28 : 0;
-      const targetSlopePitch = slope >= 0 ? -slope * 0.26 : -slope * 0.19;
-      holder.rotation.x = THREE.MathUtils.clamp(targetSlopePitch, -0.28, 0.21) - fallbackStumblePitch;
+      // Distinct forward power-hiking lean when climbing steep walls (like pushing hands on thighs)
+      const powerHikeExtra = shouldWalk && slope > 0.55 ? -Math.min(0.18, (slope - 0.55) * 0.22) : 0;
+      const targetSlopePitch =
+        slope >= 0 ? -slope * 0.27 + powerHikeExtra : -slope * 0.19;
+      holder.rotation.x = THREE.MathUtils.clamp(targetSlopePitch, -0.44, 0.22) - fallbackStumblePitch;
+
+      // Subtle, athletic lateral body roll into trail curves and steering shifts
+      const leanAlpha = safeDt > 0 ? 1 - Math.exp(-8.5 * safeDt) : 1;
+      smoothedCurveLean += (THREE.MathUtils.clamp(curveLean, -0.18, 0.18) - smoothedCurveLean) * leanAlpha;
+      holder.rotation.z = smoothedCurveLean;
 
       mixer.update(safeDt);
       syncDorsalKitToSpine();
@@ -1465,9 +1516,11 @@ export class GLBRunnerManager {
       updateAnimation,
       triggerStumble,
       triggerVictory,
+      setHasWon,
+      getHasWon: () => hasWon,
       getAnimState: () => activeState,
-      updatePose: (_phase, walking, slope, boostActive, hydroActive) => {
-        updateAnimation(0, walking ? 5.2 : 11.5, walking, slope, boostActive, hydroActive);
+      updatePose: (_phase, walking, slope, boostActive, hydroActive, curveLean = 0) => {
+        updateAnimation(0, walking ? 5.2 : 11.5, walking, slope, boostActive, hydroActive, curveLean);
       },
       dispose: () => {
         mixer.stopAllAction();

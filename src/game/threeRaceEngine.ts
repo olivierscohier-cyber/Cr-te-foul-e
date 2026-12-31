@@ -2,20 +2,33 @@ import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { BOT_FIRST_NAMES, BOT_JERSEY_COLORS, getEquipmentById } from './catalog';
 import {
+  OBSTACLE_IMMUNITY_SECONDS,
+  OBSTACLE_STUMBLE_SLOW_SECONDS,
+  POST_FINISH_COAST_DISTANCE_M,
+  RUNNER_OBSTACLE_RADIUS_M,
   applySurfaceAndStumbleModifiers,
   buildRaceCourse,
+  computeDownhillRisk,
   computeRunnerDynamics,
   computeStartPosition,
   createBotCompetitorProfile,
+  findCollidingObstacle,
   generateHorizonMountains,
   resolveRunnerCollision,
+  shouldPowerHike,
+  stepPostFinishDeceleration,
   type RunnerCollisionBody,
+  type WorldObstacleCollider,
 } from './rules';
 import {
+  POST_FINISH_EXTENSION_M,
+  VISUAL_SLOPE_SCALE,
   buildCourseElevationProfile,
-  computeSlopeCameraAdjustment,
+  computeChaseCameraFraming,
+  computeDownhillCameraJuice,
   computeValleyBankOffset,
   evaluateTerrainHeightAtXZ,
+  sampleElevationAtDistance,
   sampleElevationAtProgress,
   type CourseElevationProfile,
 } from './elevationProfile';
@@ -41,8 +54,10 @@ import {
   type WeatherBlendState,
 } from './weatherSystem';
 import {
+  BEACH_FLAG_WIND_CONFIG,
   FERN_WIND_CONFIG,
   GRASS_WIND_CONFIG,
+  SHRUB_WIND_CONFIG,
   TREE_FOLIAGE_WIND_CONFIG,
   applyGPUWindToMaterial,
   computeWindStrengthForWeather,
@@ -75,11 +90,11 @@ export interface ThreeRaceEngineOptions {
   onFinish: (outcome: FinishedRaceOutcome) => void;
 }
 
-interface TrailObstacle {
+interface TrailObstacle extends WorldObstacleCollider {
   segIdx: number;
   progress: number;
   laneX: number; // -1..+1 track coordinate
-  kind: 'log' | 'rock';
+  kind: 'log' | 'rock' | 'root';
   halfWidth: number;
 }
 
@@ -161,45 +176,199 @@ function makeSeededRand(seed: number) {
   };
 }
 
-function createArchTexture(label: string, bgHex: string): THREE.CanvasTexture {
+function createArchTexture(label: string, bgHex: string, isFinish = false): THREE.CanvasTexture {
   const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 128;
+  c.width = 768;
+  c.height = 192;
   const ctx = c.getContext('2d')!;
-  ctx.fillStyle = bgHex;
-  ctx.fillRect(0, 0, 512, 128);
-  ctx.fillStyle = 'rgba(255,255,255,0.22)';
-  ctx.fillRect(0, 0, 512, 14);
-  ctx.fillRect(0, 114, 512, 14);
+
+  // Deep woven charcoal-navy taut canvas banner (alpine race standard)
+  const grad = ctx.createLinearGradient(0, 0, 0, 192);
+  grad.addColorStop(0, isFinish ? '#251a1d' : '#1b2633');
+  grad.addColorStop(0.5, isFinish ? '#1a202b' : '#16202c');
+  grad.addColorStop(1, '#101720');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 768, 192);
+
+  // Subtle woven fabric grain
+  ctx.fillStyle = 'rgba(255,255,255,0.025)';
+  for (let y = 0; y < 192; y += 4) {
+    ctx.fillRect(0, y, 768, 1);
+  }
+
+  // Top & bottom hem trim + grommet dots
+  ctx.fillStyle = isFinish ? '#ff6b00' : bgHex;
+  ctx.fillRect(0, 0, 768, 14);
+  ctx.fillRect(0, 178, 768, 14);
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(10, 20, 748, 152);
+
+  // Metallic eyelets at corners
+  ctx.fillStyle = '#cbd5e1';
+  for (const gx of [26, 742]) {
+    for (const gy of [36, 156]) {
+      ctx.beginPath();
+      ctx.arc(gx, gy, 6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Subtle mountain crest emblems flanking the title
+  ctx.strokeStyle = isFinish ? 'rgba(255,107,0,0.85)' : 'rgba(255,255,255,0.42)';
+  ctx.lineWidth = 4;
+  ctx.lineJoin = 'round';
+  for (const ox of [96, 672]) {
+    ctx.beginPath();
+    ctx.moveTo(ox - 34, 118);
+    ctx.lineTo(ox - 10, 74);
+    ctx.lineTo(ox + 2, 96);
+    ctx.lineTo(ox + 16, 68);
+    ctx.lineTo(ox + 36, 118);
+    ctx.stroke();
+  }
+
+  // Crisp bold condensed lettering
   ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 62px "Barlow Condensed", sans-serif';
+  ctx.font = '800 94px "Barlow Condensed", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 256, 66);
+  ctx.fillText(label, 384, 100);
+
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
-function createGradeSignTexture(label: string, kind: 'climb' | 'descent'): THREE.CanvasTexture {
+function createBeachFlagTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 256;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+
+  // Deep slate-navy sail cloth with crisp diagonal alpine shading
+  const grad = ctx.createLinearGradient(0, 0, 256, 512);
+  grad.addColorStop(0, '#1e2c3d');
+  grad.addColorStop(0.55, '#15202d');
+  grad.addColorStop(1, '#0e1620');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 256, 512);
+
+  // Subtle vivid-orange trail accent stripe near top and base
+  ctx.fillStyle = '#ff6b00';
+  ctx.fillRect(0, 0, 14, 512);
+  ctx.fillRect(24, 456, 208, 8);
+
+  // Alpine mountain peak silhouette crest
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath();
+  ctx.moveTo(42, 208);
+  ctx.lineTo(94, 134);
+  ctx.lineTo(124, 172);
+  ctx.lineTo(164, 114);
+  ctx.lineTo(222, 208);
+  ctx.closePath();
+  ctx.fill();
+
+  // Snow shadow cutout lines inside peaks
+  ctx.fillStyle = '#15202d';
+  ctx.beginPath();
+  ctx.moveTo(94, 146);
+  ctx.lineTo(106, 172);
+  ctx.lineTo(86, 180);
+  ctx.closePath();
+  ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(164, 126);
+  ctx.lineTo(182, 168);
+  ctx.lineTo(154, 162);
+  ctx.closePath();
+  ctx.fill();
+
+  // Stylized "Crête & Foulée" typography
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '800 50px "Barlow Condensed", sans-serif';
+  ctx.fillText('CRÊTE', 132, 266);
+  ctx.fillStyle = '#ff6b00';
+  ctx.font = '700 32px "Barlow Condensed", sans-serif';
+  ctx.fillText('&', 132, 304);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 46px "Barlow Condensed", sans-serif';
+  ctx.fillText('FOULÉE', 132, 346);
+
+  ctx.fillStyle = 'rgba(255,255,255,0.68)';
+  ctx.font = '600 18px sans-serif';
+  ctx.fillText('TRAIL RUNNING', 132, 404);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function createCoastalSeaBumpTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 512;
+  c.height = 512;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#808080';
+  ctx.fillRect(0, 0, 512, 512);
+  const rand = makeSeededRand(8821);
+  for (let i = 0; i < 650; i++) {
+    const x = rand() * 512;
+    const y = rand() * 512;
+    const w = 18 + rand() * 64;
+    const h = 2 + rand() * 5;
+    const v = Math.round(105 + rand() * 68);
+    ctx.fillStyle = `rgba(${v},${v},${v},0.45)`;
+    ctx.fillRect(x, y, w, h);
+    if (x + w > 512) ctx.fillRect(x - 512, y, w, h);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(34, 34);
+  return tex;
+}
+
+function createGradeSignTexture(
+  label: string,
+  kind: 'climb' | 'descent',
+  severity: 'normal' | 'extreme' = 'normal',
+): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 256;
   c.height = 144;
   const ctx = c.getContext('2d')!;
 
   // Weathered alpine trail signpost plate
-  ctx.fillStyle = '#182026';
+  ctx.fillStyle = severity === 'extreme' ? '#12161d' : '#182026';
   ctx.fillRect(0, 0, 256, 144);
 
-  // Colored top strip (warm terracotta/orange for climbs, alpine emerald/sky for descents)
-  const accent = kind === 'climb' ? '#ea580c' : '#16a34a';
-  const accentLight = kind === 'climb' ? '#fb923c' : '#38bdf8';
+  // Vivid color coding: red for steep climbs/walls (+15..+25%), blue/violet for steep descents (-12..-22%)
+  const accent =
+    kind === 'climb'
+      ? severity === 'extreme'
+        ? '#dc2626'
+        : '#ea580c'
+      : severity === 'extreme'
+        ? '#7c3aed'
+        : '#0284c7';
+  const accentLight =
+    kind === 'climb'
+      ? severity === 'extreme'
+        ? '#f87171'
+        : '#fb923c'
+      : severity === 'extreme'
+        ? '#a78bfa'
+        : '#38bdf8';
   ctx.fillStyle = accent;
-  ctx.fillRect(0, 0, 256, 22);
+  ctx.fillRect(0, 0, 256, severity === 'extreme' ? 26 : 22);
 
-  // Crisp inner border
-  ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-  ctx.lineWidth = 4;
+  // Crisp inner border (vivid tint on extreme wall/descent warnings)
+  ctx.strokeStyle = severity === 'extreme' ? accentLight : 'rgba(255,255,255,0.28)';
+  ctx.lineWidth = severity === 'extreme' ? 5 : 4;
   ctx.strokeRect(6, 6, 244, 132);
 
   // Slope triangle icon on left
@@ -233,12 +402,12 @@ function createGradeSignTexture(label: string, kind: 'climb' | 'descent'): THREE
   }
   ctx.restore();
 
-  // Grade text (+12%, -9%)
-  ctx.fillStyle = '#ffffff';
+  // Grade text (+21% in vivid red tint, -18% in vivid violet/blue tint, normal in crisp white)
+  ctx.fillStyle = severity === 'extreme' ? (kind === 'climb' ? '#fecaca' : '#ddd6fe') : '#ffffff';
   ctx.font = 'bold 58px "Barlow Condensed", sans-serif';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(label, 166, 84);
+  ctx.fillText(label, 166, 86);
 
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -272,6 +441,7 @@ export class ThreeRaceEngine {
   private visualAltScale = 0.2;
   private segments: RaceSegment[];
   private pathSamples: PathSample[] = [];
+  private finishSampleIdx = 0;
   private totalParticipants: number;
   private targetBaseProgressPerSec: number;
 
@@ -282,6 +452,7 @@ export class ThreeRaceEngine {
   private glbManager: GLBRunnerManager;
   private unsubscribeGLB: (() => void) | null = null;
   private riverMeshes: THREE.Mesh[] = [];
+  private seaBumpTexture: THREE.Texture | null = null;
   private snowPoints: THREE.Points | null = null;
   private trailParticles: TrailParticleSystem;
   private weatherEffects: WeatherEffectsController;
@@ -306,6 +477,14 @@ export class ThreeRaceEngine {
   private running = false;
   private paused = false;
   private finished = false;
+  private hasWon = false;
+  private finalRank = 1;
+  private postFinishCoastedM = 0;
+  private postFinishInitialSpeedKmh = 12;
+  private postFinishTime = 0;
+  private finishModalDispatched = false;
+  private victoryOrbitAngle = 0;
+  private winnerBotId: number | null = null;
   private disposed = false;
   private timer = new THREE.Timer();
   private cameraMode: CameraViewMode = 'chase';
@@ -326,9 +505,13 @@ export class ThreeRaceEngine {
   private bumpCooldown = 0;
   private obstacleCooldown = 0;
   private rainSlipCooldown = 0;
+  private downhillSlipCooldown = 0;
   private stumbleSlowTimer = 0;
   private bumpFlash = 0;
   private slippedFlash = 0;
+  private descentRisk = 0;
+  private isBraking = false;
+  private isPowerHiking = false;
   private hudTimer = 0;
 
   // Consumables
@@ -341,6 +524,7 @@ export class ThreeRaceEngine {
   private gelUsed = 0;
   private boostTimer = 0;
   private boostStrength = 0;
+  private activeBoostKind: 'powder' | 'gel' | null = null;
 
   // Input flags & analog gamepad axis
   private steerLeftHeld = false;
@@ -356,6 +540,8 @@ export class ThreeRaceEngine {
   private currentCamPos = new THREE.Vector3(0, 3.2, 6.2);
   private currentCamLook = new THREE.Vector3(0, 1.5, -14);
   private smoothedCamGrade = 0;
+  private baseFov = 56;
+  private smoothedFovDelta = 0;
 
   constructor(opts: ThreeRaceEngineOptions) {
     this.container = opts.container;
@@ -369,9 +555,10 @@ export class ThreeRaceEngine {
 
     this.elevationProfile = buildCourseElevationProfile(this.race);
     this.segments = buildRaceCourse(this.race, this.elevationProfile);
-    // Keep visual 3D steepness proportional to authentic grade % across every race distance (5 km -> 170 km)
+    // Apply visualSlopeScale = 1.35 ONLY on the 3D terrain mesh & path height (real D+/D- remain exact)
     const worldTrackLengthM = Math.max(200, (this.segments.length - 1) * SEGMENT_LEN);
-    this.visualAltScale = (worldTrackLengthM / Math.max(500, this.elevationProfile.totalDistanceM)) * 1.45;
+    this.visualAltScale =
+      (worldTrackLengthM / Math.max(500, this.elevationProfile.totalDistanceM)) * VISUAL_SLOPE_SCALE;
     this.totalParticipants = this.race.botCount + 1;
     this.targetBaseProgressPerSec = 1 / Math.max(25, this.race.durationSeconds);
 
@@ -399,25 +586,33 @@ export class ThreeRaceEngine {
     this.renderer.domElement.dataset.testid = 'race-canvas';
     this.container.appendChild(this.renderer.domElement);
 
-    // 2. Scene & Exponential Morning Mist Fog matched to golden-hour Sky horizon
+    // 2. Scene & Exponential Morning Mist Fog with bluish aerial perspective matched to biome Sky horizon
     this.scene = new THREE.Scene();
     const fogColor =
       this.race.biome === 'alpine'
-        ? 0xdce4ec
-        : this.race.biome === 'forest'
-          ? 0xd8d9c8
-          : 0xebd9c3;
+        ? 0xc6dcf0
+        : this.race.biome === 'coastal'
+          ? 0xc2dff4
+          : this.race.biome === 'forest'
+            ? 0xcbd8da
+            : 0xd9e0e4;
     this.scene.background = new THREE.Color(fogColor);
     this.scene.fog = new THREE.FogExp2(
       fogColor,
-      this.race.biome === 'forest' ? 0.0056 : this.race.biome === 'alpine' ? 0.0038 : 0.0046,
+      this.race.biome === 'forest'
+        ? 0.0052
+        : this.race.biome === 'coastal'
+          ? 0.0031
+          : this.race.biome === 'alpine'
+            ? 0.0034
+            : 0.0042,
     );
 
-    // 3. Camera (far plane large enough for the physical Sky dome)
+    // 3. Camera (far plane large enough for the physical Sky dome & distant panoramas)
     const rect = this.container.getBoundingClientRect();
     const initW = Math.max(280, rect.width || window.innerWidth);
     const initH = Math.max(280, rect.height || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(56, initW / initH, 0.25, 1600);
+    this.camera = new THREE.PerspectiveCamera(56, initW / initH, 0.25, 1800);
 
     // 4. Physical Golden-Morning Sky (Sky addon) + PMREM environment generated from it
     this.buildGoldenMorningSky();
@@ -425,22 +620,30 @@ export class ThreeRaceEngine {
     // 5. Golden Morning Lighting Rig matched to physical sun direction
     const hemiSky =
       this.race.biome === 'alpine'
-        ? 0xbad6f2
-        : this.race.biome === 'forest'
-          ? 0xdce6cf
-          : 0xffe6c4;
+        ? 0xb6d6f6
+        : this.race.biome === 'coastal'
+          ? 0xb8defa
+          : this.race.biome === 'forest'
+            ? 0xd6e4d2
+            : 0xf6e6ce;
     const hemiGround =
       this.race.biome === 'alpine'
         ? 0x626b75
-        : this.race.biome === 'forest'
-          ? 0x3b4929
-          : 0x5c683d;
-    this.hemiLight = new THREE.HemisphereLight(hemiSky, hemiGround, 0.9);
+        : this.race.biome === 'coastal'
+          ? 0x8f8876
+          : this.race.biome === 'forest'
+            ? 0x3b4929
+            : 0x5c683d;
+    this.hemiLight = new THREE.HemisphereLight(hemiSky, hemiGround, 0.92);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight(
-      this.race.biome === 'alpine' ? 0xffe8c8 : 0xffd79e,
-      2.8,
+      this.race.biome === 'alpine'
+        ? 0xffe8c8
+        : this.race.biome === 'coastal'
+          ? 0xfff1d2
+          : 0xffd9a2,
+      this.race.biome === 'coastal' ? 3.0 : 2.85,
     );
     this.sunLight.position.copy(this.sunDir).multiplyScalar(64);
     this.sunLight.castShadow = !this.isSoftwareGl;
@@ -459,12 +662,12 @@ export class ThreeRaceEngine {
     this.scene.add(this.sunLight.target);
 
     // Subtle cool sky fill opposite the golden sun so shadows retain natural detail
-    this.fillLight = new THREE.DirectionalLight(0x9bc0e8, 0.52);
+    this.fillLight = new THREE.DirectionalLight(0x9bc0e8, 0.56);
     this.fillLight.position.set(-this.sunDir.x * 40, 26, -this.sunDir.z * 40);
     this.scene.add(this.fillLight);
 
-    // 6. Build Procedural PBR Textures & Full 3D World
-    this.textures = createProceduralTextureSet(this.renderer);
+    // 6. Build 1024px Biome-Adaptive Procedural PBR Textures & Full 3D World
+    this.textures = createProceduralTextureSet(this.renderer, this.race.biome);
     this.registerWettableTrailMaterials();
     this.buildPathSpline();
     this.buildDistantMountains();
@@ -566,12 +769,14 @@ export class ThreeRaceEngine {
       TOTAL_TRACK_HALF_W,
       this.race.biome,
       this.segments,
+      this.finishSampleIdx,
     );
   }
 
   private buildPathSpline() {
     this.pathSamples = [];
     const n = this.segments.length;
+    this.finishSampleIdx = Math.max(1, n - 1);
     let x = 0;
     let y = 0;
     let z = 0;
@@ -610,6 +815,44 @@ export class ThreeRaceEngine {
       x += tx * SEGMENT_LEN;
       z += tz * SEGMENT_LEN;
     }
+
+    // Extend path spline +420m (>= 400m) beyond the finish line with gentle natural valley curves
+    // so the trail, hillsides, and vegetation stretch seamlessly to the horizon with zero cliff drop-off!
+    const extraSegs = Math.ceil(POST_FINISH_EXTENSION_M / SEGMENT_LEN);
+    const totalDistM = this.elevationProfile.totalDistanceM;
+    const extDistM = this.elevationProfile.postFinishExtensionM;
+
+    for (let e = 1; e <= extraSegs; e++) {
+      const frac = e / extraSegs;
+      const sample = sampleElevationAtDistance(this.elevationProfile, totalDistM + frac * extDistM);
+      const nextY = (sample.altitudeM - this.elevationProfile.baseAltitudeM) * this.visualAltScale;
+      const dy = nextY - y;
+      y = nextY;
+
+      yaw = yaw * 0.96 + Math.sin(e * 0.085) * 0.008;
+      yaw = Math.max(-0.45, Math.min(0.45, yaw));
+
+      const tx = Math.sin(yaw);
+      const tz = -Math.cos(yaw);
+      const len = Math.hypot(tx, dy / SEGMENT_LEN, tz) || 1;
+      const rx = Math.cos(yaw);
+      const rz = Math.sin(yaw);
+
+      this.pathSamples.push({
+        x,
+        y,
+        z,
+        tx: tx / len,
+        ty: (dy / SEGMENT_LEN) / len,
+        tz: tz / len,
+        rx,
+        rz,
+        yaw,
+      });
+
+      x += tx * SEGMENT_LEN;
+      z += tz * SEGMENT_LEN;
+    }
   }
 
   private samplePathAtProgress(prog: number): {
@@ -624,15 +867,23 @@ export class ThreeRaceEngine {
     yaw: number;
     segIdx: number;
   } {
-    const pClamped = Math.max(0, Math.min(1, prog));
-    const maxIdx = this.pathSamples.length - 1;
-    const f = pClamped * maxIdx;
+    const safeProg = Number.isFinite(prog) ? prog : 0;
+    const maxIdx = Math.max(0, this.pathSamples.length - 1);
+    const finishIdx = Math.max(1, this.finishSampleIdx);
+    const f = Math.max(0, Math.min(maxIdx, Math.max(0, safeProg) * finishIdx));
     const i0 = Math.floor(f);
     const i1 = Math.min(maxIdx, i0 + 1);
     const t = f - i0;
-    const a = this.pathSamples[i0];
-    const b = this.pathSamples[i1];
-    const elev = sampleElevationAtProgress(this.elevationProfile, pClamped);
+    const a = this.pathSamples[i0] ?? this.pathSamples[0];
+    const b = this.pathSamples[i1] ?? a;
+
+    const extraSamples = Math.max(1, maxIdx - finishIdx);
+    const sampleDistM =
+      f <= finishIdx
+        ? (f / finishIdx) * this.elevationProfile.totalDistanceM
+        : this.elevationProfile.totalDistanceM +
+          ((f - finishIdx) / extraSamples) * this.elevationProfile.postFinishExtensionM;
+    const elev = sampleElevationAtDistance(this.elevationProfile, sampleDistM);
     const cubicY = (elev.altitudeM - this.elevationProfile.baseAltitudeM) * this.visualAltScale;
     return {
       x: a.x + (b.x - a.x) * t,
@@ -644,7 +895,7 @@ export class ThreeRaceEngine {
       rx: a.rx + (b.rx - a.rx) * t,
       rz: a.rz + (b.rz - a.rz) * t,
       yaw: a.yaw + (b.yaw - a.yaw) * t,
-      segIdx: i0,
+      segIdx: Math.min(this.segments.length - 1, i0),
     };
   }
 
@@ -656,28 +907,46 @@ export class ThreeRaceEngine {
     const uniforms = sky.material.uniforms;
     let turbidity = 4.6;
     if (this.race.biome === 'alpine') {
-      turbidity = 3.0;
-      uniforms['rayleigh'].value = 1.6;
-      uniforms['mieCoefficient'].value = 0.004 * (turbidity / 2);
+      turbidity = 2.8;
+      uniforms['rayleigh'].value = 1.68;
+      uniforms['mieCoefficient'].value = 0.0038 * (turbidity / 2);
       uniforms['mieDirectionalG'].value = 0.8;
+    } else if (this.race.biome === 'coastal') {
+      turbidity = 2.6;
+      uniforms['rayleigh'].value = 1.85;
+      uniforms['mieCoefficient'].value = 0.0036 * (turbidity / 2);
+      uniforms['mieDirectionalG'].value = 0.82;
     } else if (this.race.biome === 'forest') {
-      turbidity = 5.0;
-      uniforms['rayleigh'].value = 1.35;
-      uniforms['mieCoefficient'].value = 0.005 * (turbidity / 2);
+      turbidity = 4.8;
+      uniforms['rayleigh'].value = 1.4;
+      uniforms['mieCoefficient'].value = 0.0048 * (turbidity / 2);
       uniforms['mieDirectionalG'].value = 0.82;
     } else {
-      turbidity = 4.2;
-      uniforms['rayleigh'].value = 1.5;
-      uniforms['mieCoefficient'].value = 0.0045 * (turbidity / 2);
+      turbidity = 4.0;
+      uniforms['rayleigh'].value = 1.55;
+      uniforms['mieCoefficient'].value = 0.0042 * (turbidity / 2);
       uniforms['mieDirectionalG'].value = 0.82;
     }
-    uniforms['cloudCoverage'].value = this.race.biome === 'alpine' ? 0.3 : 0.38;
+    uniforms['cloudCoverage'].value =
+      this.race.biome === 'coastal' ? 0.18 : this.race.biome === 'alpine' ? 0.28 : 0.36;
 
-    // Golden morning low sun elevation positioned forward-right so rim light & mountain haze glow warmly
+    // Golden morning low sun elevation positioned forward-right so grazing light catches trail relief
     const elevationDeg =
-      this.race.biome === 'alpine' ? 18 : this.race.biome === 'forest' ? 15 : 16;
+      this.race.biome === 'coastal'
+        ? 24
+        : this.race.biome === 'alpine'
+          ? 18
+          : this.race.biome === 'forest'
+            ? 15
+            : 17;
     const azimuthDeg =
-      this.race.biome === 'alpine' ? 148 : this.race.biome === 'forest' ? 154 : 142;
+      this.race.biome === 'coastal'
+        ? 132
+        : this.race.biome === 'alpine'
+          ? 148
+          : this.race.biome === 'forest'
+            ? 154
+            : 142;
 
     const phi = THREE.MathUtils.degToRad(90 - elevationDeg);
     const theta = THREE.MathUtils.degToRad(azimuthDeg);
@@ -705,9 +974,11 @@ export class ThreeRaceEngine {
     const envGroundColor =
       this.race.biome === 'alpine'
         ? 0x76808a
-        : this.race.biome === 'forest'
-          ? 0x455635
-          : 0x677548;
+        : this.race.biome === 'coastal'
+          ? 0x9b9586
+          : this.race.biome === 'forest'
+            ? 0x455635
+            : 0x677548;
     const envGroundGeom = new THREE.SphereGeometry(78, 16, 8, 0, Math.PI * 2, Math.PI * 0.5, Math.PI * 0.5);
     const envGroundMat = new THREE.MeshStandardMaterial({
       color: envGroundColor,
@@ -744,7 +1015,7 @@ export class ThreeRaceEngine {
   }
 
   private buildDistantMountains() {
-    // Distant horizon mountain massif strictly verified >= 125m outside the entire trail corridor
+    // Distant horizon mountain massif / hills / limestone cliffs strictly verified >= 125m outside the trail corridor
     const specs = generateHorizonMountains(
       this.pathSamples,
       this.race.biome,
@@ -753,13 +1024,136 @@ export class ThreeRaceEngine {
     );
 
     const mountainGroup = new THREE.Group();
-    const rockMat = new THREE.MeshStandardMaterial({ color: 0x6c757d, roughness: 0.94, metalness: 0.02, flatShading: true });
-    const snowMat = new THREE.MeshStandardMaterial({ color: 0xf1f6fa, roughness: 0.72, metalness: 0.04, flatShading: true });
-    this.disposables.push(rockMat, snowMat);
 
-    for (const m of specs) {
-      const baseGeom = new THREE.ConeGeometry(m.radius, m.height, 7, 1);
-      const peakMesh = new THREE.Mesh(baseGeom, rockMat);
+    // Helper: sculpted jagged alpine ridge / rolling wooded hill / terraced coastal cliff silhouette
+    const makeSculptedMassifGeom = (
+      radius: number,
+      height: number,
+      style: 'alpine_peak' | 'wooded_hill' | 'coastal_cliff',
+      seed: number,
+    ): THREE.BufferGeometry => {
+      const radialSegs = style === 'alpine_peak' ? 14 : style === 'coastal_cliff' ? 12 : 14;
+      const heightSegs = style === 'alpine_peak' ? 5 : 4;
+      const g = new THREE.ConeGeometry(radius, height, radialSegs, heightSegs);
+      const pos = g.getAttribute('position') as THREE.BufferAttribute;
+      for (let v = 0; v < pos.count; v++) {
+        const vx = pos.getX(v);
+        const vy = pos.getY(v);
+        const vz = pos.getZ(v);
+        const hNorm = (vy + height * 0.5) / Math.max(1, height); // 0 base -> 1 summit
+        const ang = Math.atan2(vz, vx);
+        if (style === 'alpine_peak') {
+          // Sharp glacial arêtes & twin-shoulder alpine ridges
+          const ridgeFlute =
+            1.0 +
+            Math.sin(ang * 3 + seed) * 0.24 * (1 - hNorm * 0.55) +
+            Math.cos(ang * 5 + seed * 1.9) * 0.14 * (1 - hNorm * 0.35);
+          const shoulderY =
+            Math.sin(ang * 2 + seed * 0.7) * height * 0.08 * Math.sin(hNorm * Math.PI);
+          const pinch = 1.0 - hNorm * hNorm * 0.18;
+          pos.setXYZ(v, vx * ridgeFlute * pinch, vy + shoulderY, vz * ridgeFlute * pinch);
+        } else if (style === 'coastal_cliff') {
+          // Flat-topped terraced white limestone Calanques headland
+          const terrace =
+            1.0 +
+            Math.sin(ang * 2 + seed) * 0.28 +
+            Math.cos(ang * 4 + seed * 1.4) * 0.12;
+          const plateauY =
+            hNorm > 0.74
+              ? height * (0.24 + (hNorm - 0.74) * 0.22)
+              : vy;
+          const broadTop = hNorm > 0.6 ? 1.0 + (hNorm - 0.6) * 0.75 : 1.0;
+          pos.setXYZ(v, vx * terrace * broadTop, plateauY, vz * terrace * broadTop);
+        } else {
+          // Soft misty wooded rolling hill dome
+          const domeR = Math.pow(Math.max(0.05, 1 - hNorm * 0.72), 0.75) / Math.max(0.08, 1 - hNorm);
+          const smoothScale = hNorm > 0.96 ? 1.0 : Math.min(1.55, domeR);
+          const undulate = 1.0 + Math.sin(ang * 3 + seed) * 0.16 + Math.cos(ang * 2 - seed) * 0.11;
+          pos.setXYZ(v, vx * smoothScale * undulate, vy, vz * smoothScale * undulate);
+        }
+      }
+      g.computeVertexNormals();
+      return g;
+    };
+
+    // Bluish atmospheric perspective materials separated by depthBand ('mid' vs 'far') and ridgeStyle
+    const alpineMidMat = new THREE.MeshStandardMaterial({
+      color: 0x5d728a,
+      roughness: 0.93,
+      metalness: 0.02,
+      flatShading: true,
+    });
+    const alpineFarMat = new THREE.MeshStandardMaterial({
+      color: 0x7b98b8,
+      roughness: 0.95,
+      metalness: 0.01,
+      flatShading: true,
+    });
+    const hillMidMat = new THREE.MeshStandardMaterial({
+      color: this.race.biome === 'forest' ? 0x456658 : 0x547560,
+      roughness: 0.96,
+      metalness: 0.0,
+      flatShading: true,
+    });
+    const hillFarMat = new THREE.MeshStandardMaterial({
+      color: 0x7596a8,
+      roughness: 0.96,
+      metalness: 0.0,
+      flatShading: true,
+    });
+    const cliffMidMat = new THREE.MeshStandardMaterial({
+      color: 0xd6cfc0,
+      roughness: 0.92,
+      metalness: 0.01,
+      flatShading: true,
+    });
+    const cliffFarMat = new THREE.MeshStandardMaterial({
+      color: 0xa9bed0,
+      roughness: 0.94,
+      metalness: 0.01,
+      flatShading: true,
+    });
+    const snowCapMidMat = new THREE.MeshStandardMaterial({
+      color: 0xf4f8fc,
+      roughness: 0.72,
+      metalness: 0.03,
+      flatShading: true,
+    });
+    const snowCapFarMat = new THREE.MeshStandardMaterial({
+      color: 0xdcebf8,
+      roughness: 0.76,
+      metalness: 0.02,
+      flatShading: true,
+    });
+    this.disposables.push(
+      alpineMidMat,
+      alpineFarMat,
+      hillMidMat,
+      hillFarMat,
+      cliffMidMat,
+      cliffFarMat,
+      snowCapMidMat,
+      snowCapFarMat,
+    );
+
+    for (let idx = 0; idx < specs.length; idx++) {
+      const m = specs[idx];
+      const seed = idx * 1.73 + m.rotationY;
+      const baseGeom = makeSculptedMassifGeom(m.radius, m.height, m.ridgeStyle, seed);
+      const mat =
+        m.ridgeStyle === 'coastal_cliff'
+          ? m.depthBand === 'far'
+            ? cliffFarMat
+            : cliffMidMat
+          : m.ridgeStyle === 'wooded_hill'
+            ? m.depthBand === 'far'
+              ? hillFarMat
+              : hillMidMat
+            : m.depthBand === 'far'
+              ? alpineFarMat
+              : alpineMidMat;
+
+      const peakMesh = new THREE.Mesh(baseGeom, mat);
       peakMesh.position.set(m.x, m.y, m.z);
       peakMesh.rotation.y = m.rotationY;
       mountainGroup.add(peakMesh);
@@ -767,15 +1161,54 @@ export class ThreeRaceEngine {
 
       if (m.hasSnowCap) {
         const capH = m.height * 0.44;
-        const capR = m.radius * 0.46;
-        const capGeom = new THREE.ConeGeometry(capR, capH, 7, 1);
-        const capMesh = new THREE.Mesh(capGeom, snowMat);
+        const capR = m.radius * 0.47;
+        const capGeom = makeSculptedMassifGeom(capR, capH, 'alpine_peak', seed);
+        const capMesh = new THREE.Mesh(capGeom, m.depthBand === 'far' ? snowCapFarMat : snowCapMidMat);
         capMesh.position.set(m.x, m.y + m.height * 0.285, m.z);
         capMesh.rotation.y = m.rotationY;
         mountainGroup.add(capMesh);
         this.disposables.push(capGeom);
       }
     }
+
+    // Shimmering Mediterranean Sea vista along the left cliffside & horizon for coastal Calanques courses!
+    if (this.race.biome === 'coastal' && this.pathSamples.length > 0) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      let minY = Infinity;
+      for (let i = 0; i < this.pathSamples.length; i++) {
+        const pt = this.pathSamples[i];
+        if (pt.x < minX) minX = pt.x;
+        if (pt.x > maxX) maxX = pt.x;
+        if (pt.z < minZ) minZ = pt.z;
+        if (pt.z > maxZ) maxZ = pt.z;
+        if (pt.y < minY) minY = pt.y;
+      }
+      const cx = (minX + maxX) * 0.5 - 520;
+      const cz = (minZ + maxZ) * 0.5 - 240;
+      const seaY = minY - 22;
+      const seaBump = createCoastalSeaBumpTexture();
+      this.seaBumpTexture = seaBump;
+      const seaGeom = new THREE.PlaneGeometry(2800, 3600, 1, 1);
+      const seaMat = new THREE.MeshStandardMaterial({
+        color: 0x16689c,
+        emissive: 0x082a45,
+        emissiveIntensity: 0.24,
+        roughness: 0.22,
+        metalness: 0.14,
+        bumpMap: seaBump,
+        bumpScale: 0.35,
+        envMapIntensity: 1.15,
+      });
+      const seaMesh = new THREE.Mesh(seaGeom, seaMat);
+      seaMesh.rotation.x = -Math.PI / 2;
+      seaMesh.position.set(cx, seaY, cz);
+      mountainGroup.add(seaMesh);
+      this.disposables.push(seaBump, seaGeom, seaMat);
+    }
+
     this.scene.add(mountainGroup);
   }
 
@@ -834,12 +1267,13 @@ export class ThreeRaceEngine {
     // Unified flanking hillside offset identical to getTerrainHeight(x, z) -> zero offset for all props
     const slopeHeight = (side: -1 | 1, segIdx: number, colIdx: number) => {
       if (colIdx === 0) return -0.02;
+      const isRiver = segIdx <= this.finishSampleIdx && Boolean(this.segments[segIdx]?.hasRiver);
       return computeValleyBankOffset(
         side,
         segIdx,
         sideOffsets[colIdx],
         this.race.biome,
-        Boolean(this.segments[segIdx]?.hasRiver),
+        isRiver,
       );
     };
 
@@ -847,11 +1281,16 @@ export class ThreeRaceEngine {
     const minAlt = Math.min(...this.segments.map((s) => s.altitudeM));
     const maxAlt = Math.max(...this.segments.map((s) => s.altitudeM));
     const altRange = Math.max(1, maxAlt - minAlt);
+    const lastSeg = this.segments[this.segments.length - 1];
 
     for (let i = 0; i < n; i++) {
       const p = this.pathSamples[i];
-      const seg = this.segments[i];
-      const altFrac = (seg.altitudeM - minAlt) / altRange;
+      const seg = i < this.segments.length ? this.segments[i] : lastSeg;
+      const altM =
+        i < this.segments.length
+          ? seg.altitudeM
+          : this.elevationProfile.baseAltitudeM + p.y / Math.max(1e-5, this.visualAltScale);
+      const altFrac = THREE.MathUtils.clamp((altM - minAlt) / altRange, 0, 1);
 
       // Left valley vertices (outer -> inner)
       for (let c = sideCols; c >= 0; c--) {
@@ -922,24 +1361,26 @@ export class ThreeRaceEngine {
           buf.vOffset += 4;
         }
 
-        // Alternating red & white balisage curb bands
-        const isRed = i % 2 === 0;
-        const cPos = isRed ? curbRedPos : curbWhitePos;
-        const cIdx = isRed ? curbRedIdx : curbWhiteIdx;
-        for (const side of [-1, 1] as const) {
-          const baseV = cPos.length / 3;
-          const inOff = side * TOTAL_TRACK_HALF_W;
-          const outOff = side * (TOTAL_TRACK_HALF_W + 0.24);
-          cPos.push(
-            p.x + p.rx * inOff, p.y + 0.04, p.z + p.rz * inOff,
-            p.x + p.rx * outOff, p.y + 0.02, p.z + p.rz * outOff,
-            pNext.x + pNext.rx * inOff, pNext.y + 0.04, pNext.z + pNext.rz * inOff,
-            pNext.x + pNext.rx * outOff, pNext.y + 0.02, pNext.z + pNext.rz * outOff,
-          );
-          if (side === 1) {
-            cIdx.push(baseV, baseV + 1, baseV + 2, baseV + 1, baseV + 3, baseV + 2);
-          } else {
-            cIdx.push(baseV + 1, baseV, baseV + 2, baseV, baseV + 3, baseV + 2);
+        // Alternating red & white balisage curb bands ONLY on village asphalt road starts (natural trails keep organic grass/earth verges)
+        if (this.race.biome === 'village' && i < this.finishSampleIdx + 4) {
+          const isRed = i % 2 === 0;
+          const cPos = isRed ? curbRedPos : curbWhitePos;
+          const cIdx = isRed ? curbRedIdx : curbWhiteIdx;
+          for (const side of [-1, 1] as const) {
+            const baseV = cPos.length / 3;
+            const inOff = side * TOTAL_TRACK_HALF_W;
+            const outOff = side * (TOTAL_TRACK_HALF_W + 0.24);
+            cPos.push(
+              p.x + p.rx * inOff, p.y + 0.04, p.z + p.rz * inOff,
+              p.x + p.rx * outOff, p.y + 0.02, p.z + p.rz * outOff,
+              pNext.x + pNext.rx * inOff, pNext.y + 0.04, pNext.z + pNext.rz * inOff,
+              pNext.x + pNext.rx * outOff, pNext.y + 0.02, pNext.z + pNext.rz * outOff,
+            );
+            if (side === 1) {
+              cIdx.push(baseV, baseV + 1, baseV + 2, baseV + 1, baseV + 3, baseV + 2);
+            } else {
+              cIdx.push(baseV + 1, baseV, baseV + 2, baseV, baseV + 3, baseV + 2);
+            }
           }
         }
       }
@@ -955,14 +1396,26 @@ export class ThreeRaceEngine {
     const normAttr = valleyGeom.getAttribute('normal') as THREE.BufferAttribute;
     const valleyCol: number[] = [];
     const mossNear = new THREE.Color(
-      this.race.biome === 'forest' ? 0x527437 : this.race.biome === 'alpine' ? 0x5d7643 : 0x6f9446,
+      this.race.biome === 'forest'
+        ? 0x527437
+        : this.race.biome === 'coastal'
+          ? 0x828858
+          : this.race.biome === 'alpine'
+            ? 0x5d7643
+            : 0x6f9446,
     );
     const grassDeep = new THREE.Color(
-      this.race.biome === 'forest' ? 0x3b5829 : this.race.biome === 'alpine' ? 0x4f6440 : 0x527235,
+      this.race.biome === 'forest'
+        ? 0x3b5829
+        : this.race.biome === 'coastal'
+          ? 0x68724b
+          : this.race.biome === 'alpine'
+            ? 0x4f6440
+            : 0x527235,
     );
-    const screeColor = new THREE.Color(0x746d5b);
-    const rockGrey = new THREE.Color(0x74797e);
-    const rockDark = new THREE.Color(0x565b61);
+    const screeColor = new THREE.Color(this.race.biome === 'coastal' ? 0xcabca0 : 0x746d5b);
+    const rockGrey = new THREE.Color(this.race.biome === 'coastal' ? 0xdcd6c8 : 0x74797e);
+    const rockDark = new THREE.Color(this.race.biome === 'coastal' ? 0xb5ae9e : 0x565b61);
     const snowTint = new THREE.Color(0xdbe4ea);
     const tmpCol = new THREE.Color();
 
@@ -1108,7 +1561,13 @@ export class ThreeRaceEngine {
     const valleyMat =
       this.race.biome === 'alpine' ? this.textures.snowValleyMaterial : this.textures.valleyMaterial;
     const vCol =
-      this.race.biome === 'alpine' ? 0xcad8c2 : this.race.biome === 'forest' ? 0x456333 : 0x628640;
+      this.race.biome === 'alpine'
+        ? 0xcad8c2
+        : this.race.biome === 'coastal'
+          ? 0x9b9976
+          : this.race.biome === 'forest'
+            ? 0x456333
+            : 0x628640;
     const vMat = new THREE.MeshStandardMaterial({
       color: vCol,
       roughness: 0.96,
@@ -1116,7 +1575,7 @@ export class ThreeRaceEngine {
       envMapIntensity: 0.14,
       map: valleyMat.map,
       bumpMap: valleyMat.bumpMap,
-      bumpScale: 0.18,
+      bumpScale: 0.24,
     });
     this.disposables.push(vMat);
     for (const side of [-1, 1] as const) {
@@ -1133,11 +1592,17 @@ export class ThreeRaceEngine {
 
   private buildEnvironmentalProps() {
     const rand = makeSeededRand(4040 + this.race.distanceKm * 17);
-    const n = this.segments.length;
+    const raceN = this.segments.length;
+    const totalSamples = this.pathSamples.length;
+    const lastSeg = this.segments[raceN - 1];
 
-    // Collect transform matrices for InstancedMesh (trees, rocks, trail pebbles, tall grass tufts, ferns, balisage stakes, snowbanks, mud)
+    // Collect transform matrices for InstancedMesh (trees, shrubs, wildflowers, rocks, pebbles, grass, ferns, fences, beach flags, stakes, snowbanks, mud)
     const treeMatrices: THREE.Matrix4[] = [];
     const treeColors: THREE.Color[] = [];
+    const shrubMatrices: THREE.Matrix4[] = [];
+    const shrubColors: THREE.Color[] = [];
+    const flowerMatrices: THREE.Matrix4[] = [];
+    const flowerColors: THREE.Color[] = [];
     const rockMatrices: THREE.Matrix4[] = [];
     const rockColors: THREE.Color[] = [];
     const pebbleMatrices: THREE.Matrix4[] = [];
@@ -1146,6 +1611,9 @@ export class ThreeRaceEngine {
     const grassColors: THREE.Color[] = [];
     const fernMatrices: THREE.Matrix4[] = [];
     const fernColors: THREE.Color[] = [];
+    const fencePostMatrices: THREE.Matrix4[] = [];
+    const fenceRailMatrices: THREE.Matrix4[] = [];
+    const flagMatrices: THREE.Matrix4[] = [];
     const snowDriftMatrices: THREE.Matrix4[] = [];
     const stakeMatrices: THREE.Matrix4[] = [];
     const mudMatrices: THREE.Matrix4[] = [];
@@ -1153,12 +1621,26 @@ export class ThreeRaceEngine {
     const propGroup = new THREE.Group();
     this.riverMeshes = [];
 
-    for (let i = 0; i < n; i++) {
-      const seg = this.segments[i];
+    // Precompute arch indices so split-rail fences and beach flags frame every KM arch, start, and finish chute
+    const archIndices = new Set<number>([0, this.finishSampleIdx]);
+    for (let i = 1; i < Math.min(raceN, this.finishSampleIdx - 4); i++) {
+      if (this.segments[i]?.hasCheckpoint) archIndices.add(i);
+    }
+    const isNearArch = (idx: number, radius = 3): boolean => {
+      for (const ai of archIndices) {
+        if (Math.abs(idx - ai) <= radius) return true;
+      }
+      return false;
+    };
+
+    for (let i = 0; i < totalSamples; i++) {
+      const isPostFinish = i > this.finishSampleIdx;
+      const seg = i < raceN ? this.segments[i] : lastSeg;
       const p = this.pathSamples[i];
+      const hasRiver = !isPostFinish && seg.hasRiver;
 
       // 1. River crossing + wooden footbridge!
-      if (seg.hasRiver && (i === 0 || !this.segments[i - 1].hasRiver)) {
+      if (hasRiver && (i === 0 || !this.segments[i - 1].hasRiver)) {
         const riverW = 140;
         const riverLen = 12.5;
         const rGeom = new THREE.PlaneGeometry(riverW, riverLen, 1, 1);
@@ -1203,7 +1685,7 @@ export class ThreeRaceEngine {
       }
 
       // 2. Mud puddles on wet trail segments (organic ragged dark brown patches)
-      if (seg.hasMud && i % 2 === 0) {
+      if (!isPostFinish && seg.hasMud && i % 2 === 0) {
         const laneOff = (rand() - 0.5) * (TOTAL_TRACK_HALF_W * 1.45);
         const mx = p.x + p.rx * laneOff;
         const mz = p.z + p.rz * laneOff;
@@ -1215,10 +1697,53 @@ export class ThreeRaceEngine {
         mudMatrices.push(_dummy.matrix.clone());
       }
 
-      // 3. Red/White Trail Balisage Stakes every 2 segments
-      if (i % 2 === 0 && !seg.hasRiver) {
+      // 3. Rustic Wooden Split-Rail Fences framing the start, KM arches & finish chute (matching alpine trail dressing!)
+      const fencedHere = i <= this.finishSampleIdx + 4 && !hasRiver && isNearArch(i, 3);
+      if (fencedHere && i < totalSamples - 1) {
+        const pNext = this.pathSamples[i + 1];
         for (const side of [-1, 1] as const) {
-          const off = side * (TOTAL_TRACK_HALF_W + 0.32);
+          const off = side * (TOTAL_TRACK_HALF_W + 0.56);
+          const x0 = p.x + p.rx * off;
+          const z0 = p.z + p.rz * off;
+          const y0 = this.getTerrainHeight(x0, z0);
+          const x1 = pNext.x + pNext.rx * off;
+          const z1 = pNext.z + pNext.rz * off;
+          const y1 = this.getTerrainHeight(x1, z1);
+
+          // 2 rustic wooden fence posts per segment
+          for (const fFrac of [0, 0.5]) {
+            const pxF = x0 + (x1 - x0) * fFrac;
+            const pzF = z0 + (z1 - z0) * fFrac;
+            const pyF = this.getTerrainHeight(pxF, pzF);
+            _dummy.position.set(pxF, pyF + 0.56, pzF);
+            _dummy.rotation.set(0, -p.yaw + (rand() - 0.5) * 0.08, (rand() - 0.5) * 0.05);
+            _dummy.scale.set(1, 0.94 + rand() * 0.14, 1);
+            _dummy.updateMatrix();
+            fencePostMatrices.push(_dummy.matrix.clone());
+          }
+
+          // Dual horizontal split wooden rails spanning between p and pNext
+          const dx = x1 - x0;
+          const dy = y1 - y0;
+          const dz = z1 - z0;
+          const spanLen = Math.hypot(dx, dy, dz);
+          const midX = (x0 + x1) * 0.5;
+          const midY = (y0 + y1) * 0.5;
+          const midZ = (z0 + z1) * 0.5;
+          const yawRail = Math.atan2(dx, dz);
+          const pitchRail = -Math.atan2(dy, Math.hypot(dx, dz));
+          for (const railH of [0.46, 0.88]) {
+            _dummy.position.set(midX, midY + railH, midZ);
+            _dummy.rotation.set(pitchRail, yawRail, 0, 'YXZ');
+            _dummy.scale.set(1, 1, Math.max(0.5, spanLen * 1.03));
+            _dummy.updateMatrix();
+            fenceRailMatrices.push(_dummy.matrix.clone());
+          }
+        }
+      } else if (i <= this.finishSampleIdx + 4 && i % 2 === 0 && !hasRiver) {
+        // Red/White Trail Balisage Stakes along unfenced open trail segments
+        for (const side of [-1, 1] as const) {
+          const off = side * (TOTAL_TRACK_HALF_W + 0.34);
           const sx = p.x + p.rx * off;
           const sz = p.z + p.rz * off;
           _dummy.position.set(sx, this.getTerrainHeight(sx, sz) + 0.55, sz);
@@ -1229,56 +1754,171 @@ export class ThreeRaceEngine {
         }
       }
 
-      // 4. Dense flanking Trees, Rocks, Trail Pebbles, Tall Grass Tufts, Woodland Ferns, Snow Drifts
-      const treeDensity = this.race.biome === 'forest' ? 5 : this.race.biome === 'village' ? 2 : 2;
-      if (!seg.hasRiver) {
+      // 3b. Curved "Crête & Foulée" Trail Beach Flags (Oriflammes) flanking start, arches, finish & scenic intervals
+      if (
+        !hasRiver &&
+        i <= this.finishSampleIdx + 3 &&
+        (i === 2 ||
+          i === 4 ||
+          isNearArch(i, 1) ||
+          (i > 6 && i < this.finishSampleIdx - 4 && i % 16 === 0))
+      ) {
+        const sidesToFlag: readonly (-1 | 1)[] =
+          i === 2 || i === this.finishSampleIdx || archIndices.has(i) ? [-1, 1] : [i % 32 === 0 ? -1 : 1];
+        for (const side of sidesToFlag) {
+          const off = side < 0 ? -(TOTAL_TRACK_HALF_W + 1.56) : TOTAL_TRACK_HALF_W + 1.02;
+          const fx = p.x + p.rx * off;
+          const fz = p.z + p.rz * off;
+          const fy = this.getTerrainHeight(fx, fz);
+          _dummy.position.set(fx, fy - 0.04, fz);
+          // Keep front textured face toward approaching runners on BOTH sides so Crête & Foulée reads crisply left-to-right
+          _dummy.rotation.set(0, -p.yaw + (side < 0 ? 0.30 : -0.30), 0);
+          _dummy.scale.set(1, 1, 1);
+          _dummy.updateMatrix();
+          flagMatrices.push(_dummy.matrix.clone());
+        }
+      }
+
+      // 4. Dense Multi-Strata Vegetation: Wild Grass, Alpine/Garrigue Blooms, Ferns, Leafy Shrubs, Eroded Boulders & Biome Trees
+      //    Continues seamlessly +420m past the finish line so the horizon stays lush and natural!
+      const treeDensity =
+        this.race.biome === 'forest'
+          ? 6
+          : this.race.biome === 'coastal'
+            ? 2
+            : this.race.biome === 'village'
+              ? 3
+              : 3;
+      if (!hasRiver) {
         for (const side of [-1, 1] as const) {
-          // Dense multi-blade grass tufts along mossy trail borders
+          // On coastal Calanques courses, keep left sea-facing cliff lower & open to preserve the Mediterranean panorama!
+          const isCoastalSeaSide = this.race.biome === 'coastal' && side === -1;
+
+          // Stratum A: Dense multi-blade wild grass tufts along trail shoulders
           if (this.race.biome !== 'alpine' || !seg.hasSnowPatch) {
-            const gCount = this.race.biome === 'alpine' ? 2 : 4;
+            const gCount = this.race.biome === 'alpine' ? 4 : this.race.biome === 'coastal' ? 3 : 5;
             for (let g = 0; g < gCount; g++) {
-              const dEdge = 0.35 + rand() * 5.8;
+              const dEdge = 0.25 + rand() * (isCoastalSeaSide ? 4.4 : 6.8);
               const dist = TOTAL_TRACK_HALF_W + dEdge;
               const off = side * dist;
               const gx = p.x + p.rx * off;
               const gz = p.z + p.rz * off;
               _dummy.position.set(gx, this.getTerrainHeight(gx, gz) - 0.04, gz);
               _dummy.rotation.set(0, rand() * Math.PI * 2, (rand() - 0.5) * 0.22);
-              const gs = 0.62 + rand() * 0.78;
-              _dummy.scale.set(gs, gs * (0.85 + rand() * 0.65), gs);
+              const gs = 0.65 + rand() * 0.85;
+              _dummy.scale.set(gs, gs * (0.85 + rand() * 0.68), gs);
               _dummy.updateMatrix();
               grassMatrices.push(_dummy.matrix.clone());
-              grassColors.push(
-                new THREE.Color().setHSL(0.24 + (rand() - 0.5) * 0.055, 0.46 + rand() * 0.14, 0.30 + rand() * 0.12),
-              );
+              if (this.race.biome === 'coastal') {
+                // Sun-baked Mediterranean dry ochre/olive grass
+                grassColors.push(
+                  new THREE.Color().setHSL(0.18 + (rand() - 0.5) * 0.05, 0.34 + rand() * 0.14, 0.34 + rand() * 0.14),
+                );
+              } else {
+                grassColors.push(
+                  new THREE.Color().setHSL(0.24 + (rand() - 0.5) * 0.055, 0.48 + rand() * 0.16, 0.30 + rand() * 0.13),
+                );
+              }
             }
           }
 
-          // Radiating woodland ferns clustered along forest & village banks
-          if (this.race.biome !== 'alpine' || (!seg.hasSnowPatch && rand() < 0.35)) {
-            const fCount = this.race.biome === 'forest' ? 3 : this.race.biome === 'village' ? 2 : 1;
+          // Stratum B: Wildflowers / Alpine Buttercups & Coastal Lavender/Cistus Blooms along grassy edges
+          if (!seg.hasSnowPatch && rand() < (this.race.biome === 'forest' ? 0.55 : 0.82)) {
+            const flCount = this.race.biome === 'alpine' || this.race.biome === 'village' ? 3 : 2;
+            for (let fl = 0; fl < flCount; fl++) {
+              const dEdge = 0.38 + rand() * 5.2;
+              const off = side * (TOTAL_TRACK_HALF_W + dEdge);
+              const fx = p.x + p.rx * off;
+              const fz = p.z + p.rz * off;
+              _dummy.position.set(fx, this.getTerrainHeight(fx, fz) - 0.02, fz);
+              _dummy.rotation.set(0, rand() * Math.PI * 2, (rand() - 0.5) * 0.16);
+              const fls = 0.72 + rand() * 0.65;
+              _dummy.scale.set(fls, fls * (0.85 + rand() * 0.5), fls);
+              _dummy.updateMatrix();
+              flowerMatrices.push(_dummy.matrix.clone());
+              if (this.race.biome === 'coastal') {
+                // Wild rosemary violet / white cistus / pale sun yellow
+                const rCol = rand();
+                flowerColors.push(
+                  rCol < 0.48
+                    ? new THREE.Color(0x9b7ed9)
+                    : rCol < 0.8
+                      ? new THREE.Color(0xf8f6ee)
+                      : new THREE.Color(0xf4cf58),
+                );
+              } else {
+                // Sunlit alpine golden buttercups, white daisies & gentian accents
+                const rCol = rand();
+                flowerColors.push(
+                  rCol < 0.64
+                    ? new THREE.Color(0xf7d046)
+                    : rCol < 0.88
+                      ? new THREE.Color(0xfaf8f0)
+                      : new THREE.Color(0x6fa6e8),
+                );
+              }
+            }
+          }
+
+          // Stratum C: Radiating woodland ferns clustered along forest, village & lower alpine banks
+          if (this.race.biome !== 'coastal' && (this.race.biome !== 'alpine' || (!seg.hasSnowPatch && rand() < 0.45))) {
+            const fCount = this.race.biome === 'forest' ? 4 : this.race.biome === 'village' ? 2 : 1;
             for (let f = 0; f < fCount; f++) {
-              const dEdge = 0.85 + rand() * 8.5;
+              const dEdge = 0.85 + rand() * 9.0;
               const dist = TOTAL_TRACK_HALF_W + dEdge;
               const off = side * dist;
               const fx = p.x + p.rx * off;
               const fz = p.z + p.rz * off;
               _dummy.position.set(fx, this.getTerrainHeight(fx, fz) - 0.03, fz);
               _dummy.rotation.set((rand() - 0.5) * 0.14, rand() * Math.PI * 2, (rand() - 0.5) * 0.14);
-              const fs = 0.75 + rand() * 0.72;
+              const fs = 0.78 + rand() * 0.76;
               _dummy.scale.set(fs, fs * (0.8 + rand() * 0.45), fs);
               _dummy.updateMatrix();
               fernMatrices.push(_dummy.matrix.clone());
               fernColors.push(
-                new THREE.Color().setHSL(0.28 + (rand() - 0.5) * 0.045, 0.46 + rand() * 0.14, 0.27 + rand() * 0.12),
+                new THREE.Color().setHSL(0.28 + (rand() - 0.5) * 0.045, 0.48 + rand() * 0.14, 0.27 + rand() * 0.12),
               );
             }
           }
 
-          // Trail-edge pebbles / gravel stones (hundreds along shoulders & rocky corridors)
-          const pCount = this.race.biome === 'alpine' ? 5 : 4;
+          // Stratum D: Leafy Low Shrubs & Mediterranean Garrigue Bushes (thyme, kermes oak, alpine bilberry, undergrowth)
+          if (!seg.hasSnowPatch) {
+            const shCount =
+              this.race.biome === 'coastal'
+                ? isCoastalSeaSide
+                  ? 2
+                  : 4
+                : this.race.biome === 'forest'
+                  ? 3
+                  : 2;
+            for (let sh = 0; sh < shCount; sh++) {
+              const dEdge = 1.4 + rand() * (isCoastalSeaSide ? 8.5 : 15.0);
+              const off = side * (TOTAL_TRACK_HALF_W + dEdge);
+              const sx = p.x + p.rx * off;
+              const sz = p.z + p.rz * off;
+              _dummy.position.set(sx, this.getTerrainHeight(sx, sz) - 0.08, sz);
+              _dummy.rotation.set(0, rand() * Math.PI * 2, (rand() - 0.5) * 0.12);
+              const shs = 0.65 + rand() * 0.85;
+              _dummy.scale.set(shs * (1.05 + rand() * 0.35), shs * (0.72 + rand() * 0.42), shs);
+              _dummy.updateMatrix();
+              shrubMatrices.push(_dummy.matrix.clone());
+              if (this.race.biome === 'coastal') {
+                // Silvery-sage garrigue olive & rosemary greens
+                shrubColors.push(
+                  new THREE.Color().setHSL(0.24 + (rand() - 0.5) * 0.06, 0.26 + rand() * 0.14, 0.27 + rand() * 0.12),
+                );
+              } else {
+                shrubColors.push(
+                  new THREE.Color().setHSL(0.28 + (rand() - 0.5) * 0.05, 0.42 + rand() * 0.14, 0.22 + rand() * 0.10),
+                );
+              }
+            }
+          }
+
+          // Stratum E: Trail-edge pebbles / gravel stones (catching grazing sunlight)
+          const pCount = this.race.biome === 'alpine' || this.race.biome === 'coastal' ? 5 : 4;
           for (let pb = 0; pb < pCount; pb++) {
-            const onEdge = rand() < 0.45;
+            const onEdge = rand() < 0.48;
             const dEdge = onEdge ? -0.35 + rand() * 1.15 : 0.4 + rand() * 7.2;
             const dist = TOTAL_TRACK_HALF_W + dEdge;
             const off = side * dist;
@@ -1290,43 +1930,56 @@ export class ThreeRaceEngine {
             _dummy.scale.set(ps * (1.0 + rand() * 0.45), ps * (0.42 + rand() * 0.35), ps * (0.9 + rand() * 0.4));
             _dummy.updateMatrix();
             pebbleMatrices.push(_dummy.matrix.clone());
-            const pv = 0.68 + rand() * 0.28;
+            const pv = this.race.biome === 'coastal' ? 0.86 + rand() * 0.18 : 0.68 + rand() * 0.28;
             pebbleColors.push(new THREE.Color(pv * 1.02, pv * 0.99, pv * 0.94));
           }
 
-          // Realistic spruce pines flanking deeper back in the valley
-          for (let t = 0; t < treeDensity; t++) {
-            if (this.race.biome === 'alpine' && seg.hasSnowPatch && rand() < 0.78) continue;
-            const dEdge = 3.4 + rand() * 30;
+          // Stratum F: Detailed Biome Trees (Mediterranean Umbrella Pines on coastal, 6-tier Alpine Spruces elsewhere)
+          const effectiveTreeDensity = isCoastalSeaSide ? (i % 3 === 0 ? 1 : 0) : treeDensity;
+          for (let t = 0; t < effectiveTreeDensity; t++) {
+            if (this.race.biome === 'alpine' && seg.hasSnowPatch && rand() < 0.76) continue;
+            const dEdge = (isCoastalSeaSide ? 5.5 : 3.2) + rand() * (isCoastalSeaSide ? 14 : 32);
             const dist = TOTAL_TRACK_HALF_W + dEdge;
             const off = side * dist;
             const txW = p.x + p.rx * off;
             const tzW = p.z + p.rz * off;
             _dummy.position.set(txW, this.getTerrainHeight(txW, tzW) - 0.35, tzW);
             _dummy.rotation.set(0, rand() * Math.PI * 2, (rand() - 0.5) * 0.07);
-            const ts = 0.82 + rand() * 0.95;
-            _dummy.scale.set(ts, ts * (0.9 + rand() * 0.5), ts);
+            const ts = 0.82 + rand() * 0.98;
+            _dummy.scale.set(ts, ts * (0.92 + rand() * 0.48), ts);
             _dummy.updateMatrix();
             treeMatrices.push(_dummy.matrix.clone());
-            const tint = 0.72 + rand() * 0.38;
-            treeColors.push(new THREE.Color(tint * 0.74, tint, tint * 0.76));
+            const tint = 0.74 + rand() * 0.36;
+            if (this.race.biome === 'coastal') {
+              treeColors.push(new THREE.Color(tint * 0.78, tint * 0.96, tint * 0.66));
+            } else {
+              treeColors.push(new THREE.Color(tint * 0.74, tint, tint * 0.76));
+            }
           }
 
-          // Larger granite boulders
-          if (rand() < (this.race.biome === 'alpine' ? 0.82 : 0.38)) {
-            const dEdge = 1.6 + rand() * 16;
+          // Stratum G: Weathered Angular Eroded Boulders
+          const rockChance =
+            this.race.biome === 'alpine' ? 0.88 : this.race.biome === 'coastal' ? 0.84 : 0.46;
+          if (rand() < rockChance) {
+            const dEdge = 1.45 + rand() * 16;
             const dist = TOTAL_TRACK_HALF_W + dEdge;
             const off = side * dist;
             const rxW = p.x + p.rx * off;
             const rzW = p.z + p.rz * off;
-            _dummy.position.set(rxW, this.getTerrainHeight(rxW, rzW) - 0.15, rzW);
+            _dummy.position.set(rxW, this.getTerrainHeight(rxW, rzW) - 0.16, rzW);
             _dummy.rotation.set(rand() * 0.5, rand() * Math.PI * 2, rand() * 0.5);
-            const rs = 0.6 + rand() * 1.45;
-            _dummy.scale.set(rs * 1.25, rs * 0.78, rs);
+            const rs = 0.62 + rand() * 1.55;
+            _dummy.scale.set(rs * 1.28, rs * 0.78, rs);
             _dummy.updateMatrix();
             rockMatrices.push(_dummy.matrix.clone());
-            const shade = 0.68 + rand() * 0.28;
-            rockColors.push(new THREE.Color(shade, shade * 0.99, shade * 0.95));
+            if (this.race.biome === 'coastal') {
+              // Bright weathered white-cream Calanques limestone outcrops
+              const ls = 0.92 + rand() * 0.16;
+              rockColors.push(new THREE.Color(ls * 1.04, ls * 1.0, ls * 0.92));
+            } else {
+              const shade = 0.68 + rand() * 0.28;
+              rockColors.push(new THREE.Color(shade, shade * 0.99, shade * 0.95));
+            }
           }
 
           // Snow drifts on alpine high-altitude sections
@@ -1346,7 +1999,12 @@ export class ThreeRaceEngine {
       }
 
       // 5. Savoyard Chalets on village biome
-      if ((seg.propLeft === 'chalet' || seg.propRight === 'chalet') && i % 4 === 0 && !seg.hasRiver) {
+      if (
+        !isPostFinish &&
+        (seg.propLeft === 'chalet' || seg.propRight === 'chalet') &&
+        i % 4 === 0 &&
+        !hasRiver
+      ) {
         const side: -1 | 1 = seg.propLeft === 'chalet' ? -1 : 1;
         const off = side * (TOTAL_TRACK_HALF_W + 8.5 + rand() * 4);
         const cxW = p.x + p.rx * off;
@@ -1357,10 +2015,15 @@ export class ThreeRaceEngine {
         propGroup.add(chalet);
       }
 
-      // 6. Cheering 3D Spectators near start, checkpoints & village
-      if ((seg.propLeft === 'spectator' || seg.propRight === 'spectator') && i % 6 === 0 && !seg.hasRiver) {
-        const side: -1 | 1 = seg.propLeft === 'spectator' ? -1 : 1;
-        const off = side * (TOTAL_TRACK_HALF_W + 1.35);
+      // 6. Cheering 3D Spectators near start, checkpoints, village & finish chute
+      if (
+        ((!isPostFinish && (seg.propLeft === 'spectator' || seg.propRight === 'spectator') && i % 6 === 0) ||
+          (i >= this.finishSampleIdx - 2 && i <= this.finishSampleIdx + 3)) &&
+        !hasRiver
+      ) {
+        const side: -1 | 1 =
+          i >= this.finishSampleIdx - 2 ? (i % 2 === 0 ? -1 : 1) : seg.propLeft === 'spectator' ? -1 : 1;
+        const off = side * (TOTAL_TRACK_HALF_W + 1.55);
         const spX = p.x + p.rx * off;
         const spZ = p.z + p.rz * off;
         const spec = this.buildSpectatorMesh(side, i);
@@ -1369,15 +2032,15 @@ export class ThreeRaceEngine {
         propGroup.add(spec);
       }
 
-      // 7. Milestone / Finish Arches
-      if (i === n - 3) {
-        const arch = this.buildArchMesh('ARRIVÉE', '#d9532f');
+      // 7. Massive Timber Milestone / Finish Arches (ARRIVÉE arch aligned right at finishSampleIdx)
+      if (i === this.finishSampleIdx) {
+        const arch = this.buildArchMesh('ARRIVÉE', '#ff6b00', true);
         arch.position.set(p.x, this.getTerrainHeight(p.x, p.z), p.z);
         arch.rotation.y = -p.yaw;
         propGroup.add(arch);
-      } else if (seg.hasCheckpoint) {
-        const km = Math.round((i / n) * this.race.distanceKm);
-        const arch = this.buildArchMesh(`KM ${km}`, '#1f5c43');
+      } else if (!isPostFinish && seg.hasCheckpoint && i < this.finishSampleIdx - 4) {
+        const km = Math.max(1, Math.round((i / raceN) * this.race.distanceKm));
+        const arch = this.buildArchMesh(`KM ${km}`, '#38bdf8', false);
         arch.position.set(p.x, this.getTerrainHeight(p.x, p.z), p.z);
         arch.rotation.y = -p.yaw;
         propGroup.add(arch);
@@ -1391,11 +2054,11 @@ export class ThreeRaceEngine {
       const sp = this.samplePathAtProgress(m.progress);
       if (this.segments[sp.segIdx]?.hasRiver) continue;
       const side: -1 | 1 = mi % 2 === 0 ? 1 : -1;
-      const off = side * (TOTAL_TRACK_HALF_W + 0.88);
+      const off = side * (TOTAL_TRACK_HALF_W + 0.92);
       const sx = sp.x + sp.rx * off;
       const sz = sp.z + sp.rz * off;
       const sy = this.getTerrainHeight(sx, sz);
-      const sign = this.buildGradeSignpostMesh(m.label, m.kind);
+      const sign = this.buildGradeSignpostMesh(m.label, m.kind, m.severity ?? 'normal');
       sign.position.set(sx, sy, sz);
       // Angle plaque subtly toward the approaching runner
       sign.rotation.y = -sp.yaw - side * 0.22;
@@ -1404,7 +2067,7 @@ export class ThreeRaceEngine {
 
     this.scene.add(propGroup);
 
-    // Helper: create a scalloped, drooping irregular spruce bough tier geometry
+    // Helper: create a scalloped, drooping irregular alpine spruce bough tier geometry
     const makeSpruceTierGeom = (radius: number, height: number, yCenter: number, segs: number, seed: number) => {
       const g = new THREE.ConeGeometry(radius, height, segs, 2);
       const pos = g.getAttribute('position') as THREE.BufferAttribute;
@@ -1415,8 +2078,8 @@ export class ThreeRaceEngine {
         const horiz = Math.hypot(vx, vz);
         if (horiz > 0.05) {
           const ang = Math.atan2(vz, vx);
-          const scallop = 1.0 + Math.sin(ang * (segs * 0.5) + seed) * 0.22 + Math.cos(ang * 3 + seed * 1.7) * 0.08;
-          const droop = vy < 0 ? Math.sin(ang * (segs * 0.5) + seed) * 0.22 : 0;
+          const scallop = 1.0 + Math.sin(ang * (segs * 0.5) + seed) * 0.24 + Math.cos(ang * 3 + seed * 1.7) * 0.09;
+          const droop = vy < 0 ? Math.sin(ang * (segs * 0.5) + seed) * 0.24 : 0;
           pos.setXYZ(v, vx * scallop, vy - droop, vz * scallop);
         }
       }
@@ -1425,60 +2088,192 @@ export class ThreeRaceEngine {
       return g;
     };
 
+    // Helper: weathered angular eroded boulder geometry (subdivided dodecahedron with faceted plane cuts)
+    const makeErodedBoulderGeom = (radius: number): THREE.BufferGeometry => {
+      const g = new THREE.DodecahedronGeometry(radius, 1);
+      const pos = g.getAttribute('position') as THREE.BufferAttribute;
+      for (let v = 0; v < pos.count; v++) {
+        let vx = pos.getX(v);
+        let vy = pos.getY(v);
+        let vz = pos.getZ(v);
+        const facet =
+          1.0 +
+          Math.sin(vx * 3.1 + vz * 2.4) * 0.14 +
+          Math.cos(vy * 3.7 - vx * 2.1) * 0.12;
+        vx *= facet;
+        vy *= facet * 0.92;
+        vz *= facet;
+        // Flatten underside slightly so boulders seat naturally into trail embankments
+        if (vy < -radius * 0.45) vy = -radius * 0.45 + (vy + radius * 0.45) * 0.35;
+        pos.setXYZ(v, vx, vy, vz);
+      }
+      g.computeVertexNormals();
+      return g;
+    };
+
     // Emit InstancedMeshes with computeBoundingSphere()
     if (treeMatrices.length > 0) {
-      // Realistic 5-tier jagged spruce pine: textured bark trunk + 5 scalloped conifer tiers
-      const trunkG = new THREE.CylinderGeometry(0.16, 0.34, 2.7, 7);
-      trunkG.translate(0, 1.35, 0);
-      const f1G = makeSpruceTierGeom(2.55, 2.7, 2.65, 10, 0.2);
-      const f2G = makeSpruceTierGeom(2.12, 2.55, 3.95, 10, 1.1);
-      const f3G = makeSpruceTierGeom(1.68, 2.4, 5.2, 9, 2.3);
-      const f4G = makeSpruceTierGeom(1.24, 2.2, 6.45, 8, 3.5);
-      const f5G = makeSpruceTierGeom(0.76, 1.9, 7.6, 7, 4.7);
+      if (this.race.biome === 'coastal') {
+        // Mediterranean Umbrella Pines (Pins Parasols): slightly curved reddish-bark trunk + domed multi-lobed parasol crown
+        const trunkG = new THREE.CylinderGeometry(0.18, 0.32, 5.1, 8, 4);
+        const tPos = trunkG.getAttribute('position') as THREE.BufferAttribute;
+        for (let v = 0; v < tPos.count; v++) {
+          const vy = tPos.getY(v) + 2.55; // 0..5.1
+          const lean = Math.sin((vy / 5.1) * Math.PI * 0.85) * 0.36;
+          tPos.setXYZ(v, tPos.getX(v) + lean, vy, tPos.getZ(v) + lean * 0.35);
+        }
+        trunkG.computeVertexNormals();
 
-      const foliageMat = new THREE.MeshStandardMaterial({
-        color: this.race.biome === 'alpine' ? 0x244630 : 0x1e4024,
-        roughness: 0.95,
-        metalness: 0.0,
-        envMapIntensity: 0.16,
-      });
-      applyGPUWindToMaterial(foliageMat, this.windUniforms, TREE_FOLIAGE_WIND_CONFIG);
-      this.disposables.push(trunkG, f1G, f2G, f3G, f4G, f5G, foliageMat);
+        const makeParasolCrown = (rx: number, ry: number, rz: number, cx: number, cy: number, cz: number, seed: number) => {
+          const g = new THREE.IcosahedronGeometry(1.0, 1);
+          const pos = g.getAttribute('position') as THREE.BufferAttribute;
+          for (let v = 0; v < pos.count; v++) {
+            const vx = pos.getX(v);
+            const vy = pos.getY(v);
+            const vz = pos.getZ(v);
+            const ang = Math.atan2(vz, vx);
+            const puff = 1.0 + Math.sin(ang * 4 + seed) * 0.14;
+            const flatBase = vy < 0 ? vy * 0.42 : vy;
+            pos.setXYZ(v, vx * rx * puff + cx, flatBase * ry + cy, vz * rz * puff + cz);
+          }
+          g.computeVertexNormals();
+          return g;
+        };
 
-      const trunkIM = new THREE.InstancedMesh(trunkG, this.textures.barkMaterial, treeMatrices.length);
-      const f1IM = new THREE.InstancedMesh(f1G, foliageMat, treeMatrices.length);
-      const f2IM = new THREE.InstancedMesh(f2G, foliageMat, treeMatrices.length);
-      const f3IM = new THREE.InstancedMesh(f3G, foliageMat, treeMatrices.length);
-      const f4IM = new THREE.InstancedMesh(f4G, foliageMat, treeMatrices.length);
-      const f5IM = new THREE.InstancedMesh(f5G, foliageMat, treeMatrices.length);
-      for (let k = 0; k < treeMatrices.length; k++) {
-        trunkIM.setMatrixAt(k, treeMatrices[k]);
-        f1IM.setMatrixAt(k, treeMatrices[k]);
-        f2IM.setMatrixAt(k, treeMatrices[k]);
-        f3IM.setMatrixAt(k, treeMatrices[k]);
-        f4IM.setMatrixAt(k, treeMatrices[k]);
-        f5IM.setMatrixAt(k, treeMatrices[k]);
-        f1IM.setColorAt(k, treeColors[k]);
-        f2IM.setColorAt(k, treeColors[k]);
-        f3IM.setColorAt(k, treeColors[k]);
-        f4IM.setColorAt(k, treeColors[k]);
-        f5IM.setColorAt(k, treeColors[k]);
+        const crownMainG = makeParasolCrown(3.1, 1.35, 2.95, 0.28, 5.45, 0.1, 0.4);
+        const crownSideAG = makeParasolCrown(2.15, 1.05, 2.0, -1.55, 4.95, 0.95, 1.7);
+        const crownSideBG = makeParasolCrown(2.05, 1.0, 2.15, 1.75, 5.05, -0.85, 3.1);
+
+        const pineMat = new THREE.MeshStandardMaterial({
+          color: 0x2c5630,
+          roughness: 0.93,
+          metalness: 0.0,
+          envMapIntensity: 0.18,
+          flatShading: true,
+        });
+        applyGPUWindToMaterial(pineMat, this.windUniforms, TREE_FOLIAGE_WIND_CONFIG);
+        this.disposables.push(trunkG, crownMainG, crownSideAG, crownSideBG, pineMat);
+
+        const trunkIM = new THREE.InstancedMesh(trunkG, this.textures.barkMaterial, treeMatrices.length);
+        const c1IM = new THREE.InstancedMesh(crownMainG, pineMat, treeMatrices.length);
+        const c2IM = new THREE.InstancedMesh(crownSideAG, pineMat, treeMatrices.length);
+        const c3IM = new THREE.InstancedMesh(crownSideBG, pineMat, treeMatrices.length);
+        for (let k = 0; k < treeMatrices.length; k++) {
+          trunkIM.setMatrixAt(k, treeMatrices[k]);
+          c1IM.setMatrixAt(k, treeMatrices[k]);
+          c2IM.setMatrixAt(k, treeMatrices[k]);
+          c3IM.setMatrixAt(k, treeMatrices[k]);
+          c1IM.setColorAt(k, treeColors[k]);
+          c2IM.setColorAt(k, treeColors[k]);
+          c3IM.setColorAt(k, treeColors[k]);
+        }
+        trunkIM.computeBoundingSphere();
+        c1IM.computeBoundingSphere();
+        c2IM.computeBoundingSphere();
+        c3IM.computeBoundingSphere();
+        c1IM.castShadow = !this.isSoftwareGl;
+        c1IM.receiveShadow = true;
+        this.scene.add(trunkIM, c1IM, c2IM, c3IM);
+      } else {
+        // Detailed 6-tier sculpted alpine spruce pine: textured bark trunk + 6 scalloped conifer tiers
+        const trunkG = new THREE.CylinderGeometry(0.15, 0.36, 3.0, 7);
+        trunkG.translate(0, 1.5, 0);
+        const f1G = makeSpruceTierGeom(2.68, 2.75, 2.6, 11, 0.2);
+        const f2G = makeSpruceTierGeom(2.26, 2.6, 3.85, 10, 1.1);
+        const f3G = makeSpruceTierGeom(1.84, 2.45, 5.05, 10, 2.3);
+        const f4G = makeSpruceTierGeom(1.42, 2.25, 6.2, 9, 3.5);
+        const f5G = makeSpruceTierGeom(1.02, 2.0, 7.35, 8, 4.7);
+        const f6G = makeSpruceTierGeom(0.62, 1.75, 8.35, 7, 5.9);
+
+        const foliageMat = new THREE.MeshStandardMaterial({
+          color: this.race.biome === 'alpine' ? 0x264d32 : 0x1e4326,
+          bumpMap: this.textures.valleyMaterial.bumpMap,
+          bumpScale: 0.24,
+          roughness: 0.92,
+          metalness: 0.0,
+          envMapIntensity: 0.16,
+        });
+        applyGPUWindToMaterial(foliageMat, this.windUniforms, TREE_FOLIAGE_WIND_CONFIG);
+        this.disposables.push(trunkG, f1G, f2G, f3G, f4G, f5G, f6G, foliageMat);
+
+        const trunkIM = new THREE.InstancedMesh(trunkG, this.textures.barkMaterial, treeMatrices.length);
+        const f1IM = new THREE.InstancedMesh(f1G, foliageMat, treeMatrices.length);
+        const f2IM = new THREE.InstancedMesh(f2G, foliageMat, treeMatrices.length);
+        const f3IM = new THREE.InstancedMesh(f3G, foliageMat, treeMatrices.length);
+        const f4IM = new THREE.InstancedMesh(f4G, foliageMat, treeMatrices.length);
+        const f5IM = new THREE.InstancedMesh(f5G, foliageMat, treeMatrices.length);
+        const f6IM = new THREE.InstancedMesh(f6G, foliageMat, treeMatrices.length);
+        for (let k = 0; k < treeMatrices.length; k++) {
+          trunkIM.setMatrixAt(k, treeMatrices[k]);
+          f1IM.setMatrixAt(k, treeMatrices[k]);
+          f2IM.setMatrixAt(k, treeMatrices[k]);
+          f3IM.setMatrixAt(k, treeMatrices[k]);
+          f4IM.setMatrixAt(k, treeMatrices[k]);
+          f5IM.setMatrixAt(k, treeMatrices[k]);
+          f6IM.setMatrixAt(k, treeMatrices[k]);
+          f1IM.setColorAt(k, treeColors[k]);
+          f2IM.setColorAt(k, treeColors[k]);
+          f3IM.setColorAt(k, treeColors[k]);
+          f4IM.setColorAt(k, treeColors[k]);
+          f5IM.setColorAt(k, treeColors[k]);
+          f6IM.setColorAt(k, treeColors[k]);
+        }
+        trunkIM.computeBoundingSphere();
+        f1IM.computeBoundingSphere();
+        f2IM.computeBoundingSphere();
+        f3IM.computeBoundingSphere();
+        f4IM.computeBoundingSphere();
+        f5IM.computeBoundingSphere();
+        f6IM.computeBoundingSphere();
+        f1IM.castShadow = !this.isSoftwareGl;
+        f2IM.castShadow = !this.isSoftwareGl;
+        f1IM.receiveShadow = true;
+        f2IM.receiveShadow = true;
+        this.scene.add(trunkIM, f1IM, f2IM, f3IM, f4IM, f5IM, f6IM);
       }
-      trunkIM.computeBoundingSphere();
-      f1IM.computeBoundingSphere();
-      f2IM.computeBoundingSphere();
-      f3IM.computeBoundingSphere();
-      f4IM.computeBoundingSphere();
-      f5IM.computeBoundingSphere();
-      f1IM.castShadow = !this.isSoftwareGl;
-      f2IM.castShadow = !this.isSoftwareGl;
-      f1IM.receiveShadow = true;
-      f2IM.receiveShadow = true;
-      this.scene.add(trunkIM, f1IM, f2IM, f3IM, f4IM, f5IM);
+    }
+
+    if (shrubMatrices.length > 0) {
+      // Smooth multi-lobe organic leafy shrub / garrigue bush cluster (single InstancedMesh draw call)
+      const baseShrub = new THREE.IcosahedronGeometry(0.66, 2);
+      const sPos = baseShrub.getAttribute('position') as THREE.BufferAttribute;
+      for (let v = 0; v < sPos.count; v++) {
+        const vx = sPos.getX(v);
+        const vy = sPos.getY(v);
+        const vz = sPos.getZ(v);
+        const ang = Math.atan2(vz, vx);
+        const lump =
+          1.0 +
+          Math.sin(ang * 3 + vy * 3.8) * 0.20 +
+          Math.cos(ang * 5 - vy * 2.4) * 0.11 +
+          Math.sin(vx * 5.2 + vz * 4.7) * 0.07;
+        const yClamped = Math.max(0.0, (vy + 0.66) * 0.86);
+        sPos.setXYZ(v, vx * lump * 1.14, yClamped, vz * lump * 1.14);
+      }
+      baseShrub.computeVertexNormals();
+      const shrubMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        bumpMap: this.textures.valleyMaterial.bumpMap,
+        bumpScale: 0.18,
+        roughness: 0.90,
+        metalness: 0.0,
+        envMapIntensity: 0.14,
+      });
+      applyGPUWindToMaterial(shrubMat, this.windUniforms, SHRUB_WIND_CONFIG);
+      this.disposables.push(baseShrub, shrubMat);
+      const shrubIM = new THREE.InstancedMesh(baseShrub, shrubMat, shrubMatrices.length);
+      for (let k = 0; k < shrubMatrices.length; k++) {
+        shrubIM.setMatrixAt(k, shrubMatrices[k]);
+        shrubIM.setColorAt(k, shrubColors[k]);
+      }
+      shrubIM.computeBoundingSphere();
+      shrubIM.castShadow = !this.isSoftwareGl;
+      shrubIM.receiveShadow = true;
+      this.scene.add(shrubIM);
     }
 
     if (rockMatrices.length > 0) {
-      const rockG = new THREE.DodecahedronGeometry(1.1, 0);
+      const rockG = makeErodedBoulderGeom(1.1);
       this.disposables.push(rockG);
       const rockIM = new THREE.InstancedMesh(rockG, this.textures.rockMaterial, rockMatrices.length);
       for (let k = 0; k < rockMatrices.length; k++) {
@@ -1560,6 +2355,46 @@ export class ThreeRaceEngine {
       this.scene.add(grassIM);
     }
 
+    if (flowerMatrices.length > 0) {
+      // Wildflower cluster: 5 small elevated bloom petals per clump swaying with the wild grass
+      const flPos: number[] = [];
+      for (let bi = 0; bi < 5; bi++) {
+        const ang = (bi / 5) * Math.PI * 2 + bi * 0.37;
+        const r = 0.06 + (bi % 3) * 0.09;
+        const cx = Math.cos(ang) * r;
+        const cz = Math.sin(ang) * r;
+        const cy = 0.34 + (bi % 3) * 0.09;
+        const sz = 0.075;
+        flPos.push(
+          cx - sz, cy, cz,
+          cx + sz, cy, cz,
+          cx, cy + 0.025, cz - sz,
+          cx - sz, cy, cz,
+          cx, cy + 0.025, cz + sz,
+          cx + sz, cy, cz,
+        );
+      }
+      const flowerG = new THREE.BufferGeometry();
+      flowerG.setAttribute('position', new THREE.Float32BufferAttribute(flPos, 3));
+      flowerG.computeVertexNormals();
+      const flowerMat = new THREE.MeshStandardMaterial({
+        color: 0xffffff,
+        roughness: 0.78,
+        metalness: 0.0,
+        envMapIntensity: 0.16,
+        side: THREE.DoubleSide,
+      });
+      applyGPUWindToMaterial(flowerMat, this.windUniforms, GRASS_WIND_CONFIG);
+      this.disposables.push(flowerG, flowerMat);
+      const flowerIM = new THREE.InstancedMesh(flowerG, flowerMat, flowerMatrices.length);
+      for (let k = 0; k < flowerMatrices.length; k++) {
+        flowerIM.setMatrixAt(k, flowerMatrices[k]);
+        flowerIM.setColorAt(k, flowerColors[k]);
+      }
+      flowerIM.computeBoundingSphere();
+      this.scene.add(flowerIM);
+    }
+
     if (fernMatrices.length > 0) {
       // Radiating 7-frond arching woodland fern (3 arched segments per frond in 1 draw call!)
       const fPos: number[] = [];
@@ -1618,6 +2453,86 @@ export class ThreeRaceEngine {
       this.scene.add(fernIM);
     }
 
+    // Rustic Wooden Split-Rail Fences (posts + dual rails via InstancedMesh)
+    if (fencePostMatrices.length > 0) {
+      const fPostG = new THREE.CylinderGeometry(0.068, 0.082, 1.18, 6);
+      this.disposables.push(fPostG);
+      const fPostIM = new THREE.InstancedMesh(fPostG, this.textures.barkMaterial, fencePostMatrices.length);
+      for (let k = 0; k < fencePostMatrices.length; k++) {
+        fPostIM.setMatrixAt(k, fencePostMatrices[k]);
+      }
+      fPostIM.computeBoundingSphere();
+      fPostIM.castShadow = !this.isSoftwareGl;
+      fPostIM.receiveShadow = true;
+      this.scene.add(fPostIM);
+    }
+
+    if (fenceRailMatrices.length > 0) {
+      const fRailG = new THREE.BoxGeometry(0.08, 0.11, 1.0);
+      this.disposables.push(fRailG);
+      const fRailIM = new THREE.InstancedMesh(fRailG, this.textures.woodMaterial, fenceRailMatrices.length);
+      for (let k = 0; k < fenceRailMatrices.length; k++) {
+        fRailIM.setMatrixAt(k, fenceRailMatrices[k]);
+      }
+      fRailIM.computeBoundingSphere();
+      fRailIM.castShadow = !this.isSoftwareGl;
+      fRailIM.receiveShadow = true;
+      this.scene.add(fRailIM);
+    }
+
+    // Curved Trail Beach Flags (Oriflammes) with GPU wind wave & Crête & Foulée mountain crest
+    if (flagMatrices.length > 0) {
+      // Curved flexible mast pole
+      const mastCurve = new THREE.CatmullRomCurve3([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0.02, 1.4, 0),
+        new THREE.Vector3(0.12, 2.55, 0),
+        new THREE.Vector3(0.46, 3.18, 0),
+        new THREE.Vector3(0.78, 3.04, 0),
+      ]);
+      const mastG = new THREE.TubeGeometry(mastCurve, 14, 0.026, 6, false);
+      const mastMat = new THREE.MeshStandardMaterial({ color: 0x161c24, roughness: 0.42, metalness: 0.55 });
+
+      // Curved teardrop feather sail mesh (subdivided so GPU wind ripples cleanly!)
+      const sailSegsY = 12;
+      const sailSegsX = 4;
+      const sailG = new THREE.PlaneGeometry(0.84, 2.58, sailSegsX, sailSegsY);
+      const sPos = sailG.getAttribute('position') as THREE.BufferAttribute;
+      for (let v = 0; v < sPos.count; v++) {
+        const u = (sPos.getX(v) + 0.42) / 0.84; // 0 along mast -> 1 outer fly edge
+        const t = (sPos.getY(v) + 1.29) / 2.58; // 0 bottom -> 1 top tip
+        // Taper width organically into a curved teardrop feather silhouette
+        const widthProfile = Math.sin(Math.pow(t, 0.65) * Math.PI * 0.94);
+        const mastCurveX = t > 0.55 ? Math.pow((t - 0.55) / 0.45, 2) * 0.46 : t * 0.05;
+        const x = mastCurveX + u * 0.82 * Math.max(0.18, widthProfile);
+        const y = 0.52 + t * 2.62 - u * Math.pow(t, 3) * 0.22;
+        const z = Math.sin(t * Math.PI) * u * 0.08;
+        sPos.setXYZ(v, x, y, z);
+      }
+      sailG.computeVertexNormals();
+
+      const flagTex = createBeachFlagTexture();
+      const flagMat = new THREE.MeshStandardMaterial({
+        map: flagTex,
+        roughness: 0.72,
+        metalness: 0.02,
+        side: THREE.DoubleSide,
+      });
+      applyGPUWindToMaterial(flagMat, this.windUniforms, BEACH_FLAG_WIND_CONFIG);
+      this.disposables.push(mastG, mastMat, sailG, flagTex, flagMat);
+
+      const mastIM = new THREE.InstancedMesh(mastG, mastMat, flagMatrices.length);
+      const sailIM = new THREE.InstancedMesh(sailG, flagMat, flagMatrices.length);
+      for (let k = 0; k < flagMatrices.length; k++) {
+        mastIM.setMatrixAt(k, flagMatrices[k]);
+        sailIM.setMatrixAt(k, flagMatrices[k]);
+      }
+      mastIM.computeBoundingSphere();
+      sailIM.computeBoundingSphere();
+      sailIM.castShadow = !this.isSoftwareGl;
+      this.scene.add(mastIM, sailIM);
+    }
+
     if (snowDriftMatrices.length > 0) {
       const driftG = new THREE.SphereGeometry(1.2, 8, 6);
       const driftMat = new THREE.MeshStandardMaterial({ color: 0xf0f6fa, roughness: 0.56 });
@@ -1655,9 +2570,9 @@ export class ThreeRaceEngine {
       this.scene.add(mudIM);
     }
 
-    // 5. Physical Trail Obstacles (fallen woodland logs & low trail boulders)
-    // Placed on single lanes only (never blocking all 3 lanes) so dodging feels rewarding
-    // and hitting one triggers the Jogging Stumble animation!
+    // 5. Physical Trail Obstacles (fallen woodland logs, gnarled roots & low trail boulders)
+    // Placed on single lanes only (never blocking all 3 lanes) and stored with exact 3D world-space
+    // (x, z, radius) so BOTH player and AI competitors share the exact same world-space collision check!
     this.obstacles = [];
     const logMatrices: THREE.Matrix4[] = [];
     const obsRockMatrices: THREE.Matrix4[] = [];
@@ -1665,7 +2580,7 @@ export class ThreeRaceEngine {
     const laneChoices = [-0.66, 0.0, 0.66];
     const spacing = this.race.biome === 'village' ? 14 : 9;
 
-    for (let i = 7; i < n - 6; i += spacing) {
+    for (let i = 7; i < raceN - 6; i += spacing) {
       const seg = this.segments[i];
       if (seg.hasRiver) continue;
       const p = this.pathSamples[i];
@@ -1674,13 +2589,26 @@ export class ThreeRaceEngine {
       const latOff = laneX * (TOTAL_TRACK_HALF_W * 0.88);
       const ox = p.x + p.rx * latOff;
       const oz = p.z + p.rz * latOff;
-      const kind: 'log' | 'rock' =
-        this.race.biome === 'alpine' ? 'rock' : rand() < 0.45 ? 'log' : 'rock';
+      const rRoll = rand();
+      const kind: 'log' | 'rock' | 'root' =
+        this.race.biome === 'alpine'
+          ? rRoll < 0.85
+            ? 'rock'
+            : 'root'
+          : rRoll < 0.34
+            ? 'log'
+            : rRoll < 0.6
+              ? 'root'
+              : 'rock';
 
+      const worldRadius = kind === 'log' ? 0.58 : kind === 'root' ? 0.52 : 0.48;
       this.obstacles.push({
         segIdx: i,
-        progress: i / Math.max(1, n - 1),
+        progress: i / Math.max(1, raceN - 1),
         laneX,
+        x: ox,
+        z: oz,
+        radius: worldRadius,
         kind,
         halfWidth: kind === 'log' ? 0.34 : 0.28,
       });
@@ -1690,6 +2618,12 @@ export class ThreeRaceEngine {
         _dummy.position.set(ox, oy + 0.13, oz);
         _dummy.rotation.set(0.03, -p.yaw + (rand() - 0.5) * 0.22, Math.PI / 2);
         _dummy.scale.set(1, 1, 1);
+        _dummy.updateMatrix();
+        logMatrices.push(_dummy.matrix.clone());
+      } else if (kind === 'root') {
+        _dummy.position.set(ox, oy + 0.08, oz);
+        _dummy.rotation.set(0.09, -p.yaw + (rand() - 0.5) * 0.6, Math.PI / 2 - 0.08);
+        _dummy.scale.set(0.76, 0.92, 0.78);
         _dummy.updateMatrix();
         logMatrices.push(_dummy.matrix.clone());
       } else {
@@ -1804,26 +2738,90 @@ export class ThreeRaceEngine {
     return g;
   }
 
-  private buildArchMesh(label: string, colorHex: string): THREE.Group {
+  private buildArchMesh(label: string, colorHex: string, isFinish = false): THREE.Group {
     const g = new THREE.Group();
-    const postMat = new THREE.MeshStandardMaterial({ color: 0x141a1e, roughness: 0.45, metalness: 0.5 });
-    const postG = new THREE.BoxGeometry(0.38, 4.9, 0.38);
+    const spanHalf = TOTAL_TRACK_HALF_W + 0.62;
+    const beamY = 4.95;
+
+    // Massive weathered rustic timber upright posts with grounded base collars
+    const postG = new THREE.BoxGeometry(0.38, 5.45, 0.38);
+    const collarG = new THREE.BoxGeometry(0.54, 0.45, 0.54);
+    const braceG = new THREE.BoxGeometry(0.22, 1.48, 0.22);
+    const ironMat = new THREE.MeshStandardMaterial({ color: 0x1c232b, roughness: 0.45, metalness: 0.72 });
+    const strapG = new THREE.BoxGeometry(0.44, 0.16, 0.44);
+
     for (const side of [-1, 1] as const) {
-      const post = new THREE.Mesh(postG, postMat);
-      post.position.set(side * (TOTAL_TRACK_HALF_W + 0.55), 2.45, 0);
+      const px = side * spanHalf;
+      const post = new THREE.Mesh(postG, this.textures.barkMaterial);
+      post.position.set(px, 2.62, 0);
+      post.castShadow = !this.isSoftwareGl;
+      post.receiveShadow = true;
       g.add(post);
+
+      const collar = new THREE.Mesh(collarG, this.textures.stoneMaterial);
+      collar.position.set(px, 0.18, 0);
+      collar.receiveShadow = true;
+      g.add(collar);
+
+      // Diagonal timber knee braces under the heavy horizontal crossbeam
+      const brace = new THREE.Mesh(braceG, this.textures.woodMaterial);
+      brace.position.set(px - side * 0.58, beamY - 0.62, 0);
+      brace.rotation.z = side * (Math.PI * 0.25);
+      brace.castShadow = !this.isSoftwareGl;
+      g.add(brace);
+
+      // Dark forged iron tie collar where post meets horizontal crossbeam
+      const strap = new THREE.Mesh(strapG, ironMat);
+      strap.position.set(px, beamY, 0);
+      g.add(strap);
     }
-    const bannerTex = createArchTexture(label, colorHex);
-    const bannerMat = new THREE.MeshStandardMaterial({ map: bannerTex, roughness: 0.6 });
-    const bannerG = new THREE.BoxGeometry(TOTAL_TRACK_HALF_W * 2 + 1.5, 1.35, 0.42);
-    const banner = new THREE.Mesh(bannerG, bannerMat);
-    banner.position.set(0, 4.7, 0);
-    g.add(banner);
-    this.disposables.push(postMat, postG, bannerTex, bannerMat, bannerG);
+
+    // Heavy overhanging horizontal timber crossbeam
+    const beamG = new THREE.BoxGeometry(spanHalf * 2 + 1.55, 0.36, 0.42);
+    const beam = new THREE.Mesh(beamG, this.textures.woodMaterial);
+    beam.position.set(0, beamY, 0);
+    beam.castShadow = !this.isSoftwareGl;
+    beam.receiveShadow = true;
+    g.add(beam);
+
+    // Suspended taut dark canvas race banner hanging cleanly below the timber lintel
+    const bannerW = spanHalf * 2 - 0.68;
+    const bannerH = 1.26;
+    const bannerTex = createArchTexture(label, colorHex, isFinish);
+    const bannerMat = new THREE.MeshStandardMaterial({
+      map: bannerTex,
+      roughness: 0.72,
+      metalness: 0.04,
+      side: THREE.DoubleSide,
+    });
+    const bannerG = new THREE.PlaneGeometry(bannerW, bannerH);
+    const bannerFront = new THREE.Mesh(bannerG, bannerMat);
+    bannerFront.position.set(0, beamY - 0.92, 0.04);
+    bannerFront.castShadow = !this.isSoftwareGl;
+    g.add(bannerFront);
+
+    const bannerBack = new THREE.Mesh(bannerG, bannerMat);
+    bannerBack.position.set(0, beamY - 0.92, -0.04);
+    bannerBack.rotation.y = Math.PI;
+    g.add(bannerBack);
+
+    // Tension cords suspending the banner from the lintel & side posts
+    const cordG = new THREE.CylinderGeometry(0.018, 0.018, 0.36, 5);
+    for (const cx of [-bannerW * 0.45, 0, bannerW * 0.45]) {
+      const cord = new THREE.Mesh(cordG, ironMat);
+      cord.position.set(cx, beamY - 0.19, 0);
+      g.add(cord);
+    }
+
+    this.disposables.push(postG, collarG, braceG, ironMat, strapG, beamG, bannerTex, bannerMat, bannerG, cordG);
     return g;
   }
 
-  private buildGradeSignpostMesh(label: string, kind: 'climb' | 'descent'): THREE.Group {
+  private buildGradeSignpostMesh(
+    label: string,
+    kind: 'climb' | 'descent',
+    severity: 'normal' | 'extreme' = 'normal',
+  ): THREE.Group {
     const g = new THREE.Group();
     const postG = new THREE.CylinderGeometry(0.052, 0.064, 1.85, 7);
     const post = new THREE.Mesh(postG, this.textures.woodMaterial);
@@ -1837,10 +2835,10 @@ export class ThreeRaceEngine {
     backing.castShadow = !this.isSoftwareGl;
     g.add(backing);
 
-    const faceTex = createGradeSignTexture(label, kind);
+    const faceTex = createGradeSignTexture(label, kind, severity);
     const faceMat = new THREE.MeshStandardMaterial({
       map: faceTex,
-      roughness: 0.48,
+      roughness: 0.45,
       metalness: 0.05,
     });
     const faceG = new THREE.PlaneGeometry(0.88, 0.50);
@@ -2021,6 +3019,10 @@ export class ThreeRaceEngine {
       oldPlayer.dispose();
       this.playerRig = newPlayer;
       this.scene.add(newPlayer.root);
+      if (this.finished && this.hasWon) {
+        newPlayer.setHasWon?.(true);
+        newPlayer.triggerVictory?.(this.race.distanceKm, this.race.distanceKm, 1);
+      }
       newPlayer.update?.(0.016, this.speedKmh);
     }
 
@@ -2037,6 +3039,10 @@ export class ThreeRaceEngine {
       oldBot.dispose();
       b.rig = newBot;
       this.scene.add(newBot.root);
+      if (this.winnerBotId === b.id) {
+        newBot.setHasWon?.(true);
+        newBot.triggerVictory?.(this.race.distanceKm, this.race.distanceKm, 1);
+      }
       newBot.update?.(0.016, b.speedKmh);
     }
 
@@ -2074,8 +3080,9 @@ export class ThreeRaceEngine {
     this.playerRig = newPlayer;
     this.scene.add(newPlayer.root);
 
-    if (this.finished) {
-      newPlayer.triggerVictory?.(this.race.distanceKm, this.race.distanceKm);
+    if (this.finished && this.hasWon) {
+      newPlayer.setHasWon?.(true);
+      newPlayer.triggerVictory?.(this.race.distanceKm, this.race.distanceKm, 1);
     }
     if (newPlayer.update) {
       newPlayer.update(0.016, this.speedKmh);
@@ -2086,14 +3093,20 @@ export class ThreeRaceEngine {
     this.renderer.render(this.scene, this.camera);
   }
 
-  /** Manually triggers a stumble on the player (obstacle hit, wet-ground slip, or verification). */
-  triggerPlayerStumble(reason: 'obstacle' | 'slip' = 'obstacle') {
-    this.stumbleSlowTimer = 0.85;
+  /** Manually triggers a stumble on the player (obstacle hit, wet-ground slip, steep descent fall, or verification). */
+  triggerPlayerStumble(reason: 'obstacle' | 'slip' | 'descent' = 'obstacle') {
+    const slowDuration =
+      reason === 'obstacle'
+        ? OBSTACLE_STUMBLE_SLOW_SECONDS
+        : reason === 'descent'
+          ? 1.35
+          : 1.05;
+    this.stumbleSlowTimer = Math.max(this.stumbleSlowTimer, slowDuration);
     this.bumpFlash = 1;
-    if (reason === 'slip') {
+    if (reason === 'slip' || reason === 'descent') {
       this.slippedFlash = 1.65;
     }
-    this.shakeTrauma = Math.max(this.shakeTrauma, 0.5);
+    this.shakeTrauma = Math.max(this.shakeTrauma, reason === 'descent' ? 0.65 : 0.52);
     this.playerRig.triggerStumble?.();
     soundEngine.playBump();
     const seg = this.segments[this.getCurrentSegmentIndex()];
@@ -2236,7 +3249,8 @@ export class ThreeRaceEngine {
     const h = Math.max(260, Math.round(rect.height || window.innerHeight));
     const aspect = w / h;
     // Keep the 3D runner & 3-lane trail framed naturally across portrait phones, landscape phones, and desktop
-    this.camera.fov = aspect < 0.85 ? 62 : aspect > 1.35 ? 50 : 56;
+    this.baseFov = aspect < 0.85 ? 62 : aspect > 1.35 ? 50 : 56;
+    this.camera.fov = this.baseFov + this.smoothedFovDelta;
     this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
@@ -2277,9 +3291,16 @@ export class ThreeRaceEngine {
     this.running = true;
     this.paused = false;
     this.finished = false;
+    this.hasWon = false;
+    this.postFinishCoastedM = 0;
+    this.postFinishTime = 0;
+    this.finishModalDispatched = false;
+    this.victoryOrbitAngle = 0;
+    this.winnerBotId = null;
     this.timer.reset();
     this.timer.update();
     soundEngine.startRaceAmbience();
+    soundEngine.startRaceMusic(this.race.id);
 
     const animate = () => {
       if (!this.running) return;
@@ -2291,15 +3312,7 @@ export class ThreeRaceEngine {
       if (!this.paused && !this.finished) {
         this.update(delta);
       } else if (!this.paused && this.finished) {
-        // Keep foliage swaying gently and AnimationMixers advancing post-finish!
-        this.windUniforms.uTime.value += delta;
-        this.playerRig.updateAnimation?.(delta, 0, false, 0, false, false);
-        for (let i = 0; i < this.bots.length; i++) {
-          const b = this.bots[i];
-          if (b.rig.root.visible) {
-            b.rig.updateAnimation?.(delta, 0, false, 0, false, false);
-          }
-        }
+        this.updatePostFinish(delta);
       }
       this.renderer.render(this.scene, this.camera);
       this.scheduleNextFrame(animate);
@@ -2312,10 +3325,14 @@ export class ThreeRaceEngine {
     if (paused) {
       this.clearHeldInputs();
       soundEngine.stopRaceAmbience();
+      soundEngine.stopRaceMusic(false);
     } else {
       this.timer.reset();
       this.timer.update();
-      if (!this.finished) soundEngine.startRaceAmbience();
+      if (!this.finished) {
+        soundEngine.startRaceAmbience();
+        soundEngine.startRaceMusic(this.race.id);
+      }
     }
   }
 
@@ -2332,6 +3349,7 @@ export class ThreeRaceEngine {
     this.disposed = true;
     this.running = false;
     soundEngine.stopRaceAmbience();
+    soundEngine.stopRaceMusic(true);
     this.unsubscribeGLB?.();
     this.unsubscribeGLB = null;
     cancelAnimationFrame(this.frameId);
@@ -2386,6 +3404,17 @@ export class ThreeRaceEngine {
     this.targetLaneX = target;
   }
 
+  /**
+   * Relative trackpad steering: adds a proportional horizontal displacement delta
+   * to the runner's smooth lateral target without needing to aim at a fixed spot.
+   */
+  nudgeRelativeLateral(deltaLaneX: number) {
+    if (!Number.isFinite(deltaLaneX) || Math.abs(deltaLaneX) < 1e-5) return;
+    const base = this.targetLaneX ?? this.playerX;
+    this.targetLaneX = Math.max(-0.86, Math.min(0.86, base + deltaLaneX));
+    this.pushHud(true);
+  }
+
   setEffortKey(dir: 'up' | 'down', held: boolean) {
     if (dir === 'up') this.effortUpHeld = held;
     if (dir === 'down') this.effortDownHeld = held;
@@ -2419,6 +3448,7 @@ export class ThreeRaceEngine {
     this.energy = Math.min(100, this.energy + 18);
     this.boostTimer = Math.max(this.boostTimer, 3.0);
     this.boostStrength = Math.max(this.boostStrength, 0.14);
+    this.activeBoostKind = 'powder';
     soundEngine.playBoost(false);
     this.spawnBurstWorld(this.playerRig.root.position, 0xe9c46a, 14);
     this.pushHud(true);
@@ -2432,6 +3462,7 @@ export class ThreeRaceEngine {
     this.energy = Math.min(100, this.energy + 34);
     this.boostTimer = Math.max(this.boostTimer, 4.5);
     this.boostStrength = Math.max(this.boostStrength, 0.28);
+    this.activeBoostKind = 'gel';
     soundEngine.playBoost(true);
     this.spawnBurstWorld(this.playerRig.root.position, 0xf4a261, 18);
     this.pushHud(true);
@@ -2439,7 +3470,8 @@ export class ThreeRaceEngine {
   }
 
   private getCurrentSegmentIndex(): number {
-    const idx = Math.floor(Math.max(0, this.progress) * this.segments.length);
+    const safeProg = Number.isFinite(this.progress) ? this.progress : 0;
+    const idx = Math.floor(Math.max(0, safeProg) * this.segments.length);
     return Math.max(0, Math.min(this.segments.length - 1, idx));
   }
 
@@ -2469,8 +3501,12 @@ export class ThreeRaceEngine {
     this.rainSlipCooldown = Math.max(0, this.rainSlipCooldown - dt);
     this.elapsedSeconds += dt;
 
-    // Flowing alpine river water animation
+    // Flowing alpine river water & Mediterranean sea shimmer animation
     this.textures.riverTexture.offset.x += dt * 0.42;
+    if (this.seaBumpTexture) {
+      this.seaBumpTexture.offset.x += dt * 0.035;
+      this.seaBumpTexture.offset.y += dt * 0.018;
+    }
 
     // Poll connected Bluetooth/USB hardware gamepad if present
     let hwSteerAxis = 0;
@@ -2515,23 +3551,26 @@ export class ThreeRaceEngine {
       this.playerVx += steerInput * 6.4 * focusAgility * dt;
     } else if (this.targetLaneX !== null) {
       const diff = this.targetLaneX - this.playerX;
-      if (Math.abs(diff) < 0.025) {
+      if (Math.abs(diff) < 0.015) {
         this.playerX = this.targetLaneX;
-        this.playerVx *= 0.4;
+        this.playerVx *= 0.32;
         this.targetLaneX = null;
       } else {
-        this.playerVx = Math.max(-2.1, Math.min(2.1, diff * 7.2));
+        this.playerVx = Math.max(-2.65, Math.min(2.65, diff * 9.5));
       }
     } else {
       this.playerVx *= Math.pow(0.0012, dt);
     }
-    this.playerVx = Math.max(-2.15, Math.min(2.15, this.playerVx));
+    this.playerVx = Math.max(-2.65, Math.min(2.65, this.playerVx));
     this.playerX += this.playerVx * dt;
 
     const seg = this.segments[this.getCurrentSegmentIndex()];
     this.playerX = Math.max(-0.88, Math.min(0.88, this.playerX));
 
-    if (this.boostTimer > 0) this.boostTimer = Math.max(0, this.boostTimer - dt);
+    if (this.boostTimer > 0) {
+      this.boostTimer = Math.max(0, this.boostTimer - dt);
+      if (this.boostTimer === 0) this.activeBoostKind = null;
+    }
     if (this.hydrationTimer > 0) this.hydrationTimer = Math.max(0, this.hydrationTimer - dt);
 
     const currentLane = this.getCurrentLane();
@@ -2544,6 +3583,7 @@ export class ThreeRaceEngine {
       energy: this.energy,
       terrain: currentTerrain,
       slope: playerElev.slopeNorm,
+      gradePct: playerElev.gradePct,
       raceDistanceKm: this.race.distanceKm,
       boostTimer: this.boostTimer,
       boostStrength: this.boostStrength,
@@ -2551,9 +3591,10 @@ export class ThreeRaceEngine {
     });
 
     this.obstacleCooldown = Math.max(0, this.obstacleCooldown - dt);
+    this.downhillSlipCooldown = Math.max(0, this.downhillSlipCooldown - dt);
     this.stumbleSlowTimer = Math.max(0, this.stumbleSlowTimer - dt);
 
-    // Shared mud & stumble penalties (identical function for player and all AI competitors)
+    // Shared mud & stumble penalties (identical function for player and all AI competitors: -55% on stumble)
     this.prevSpeedKmh = this.speedKmh;
     this.speedKmh = applySurfaceAndStumbleModifiers(
       dyn.speedKmh,
@@ -2567,7 +3608,8 @@ export class ThreeRaceEngine {
 
     const accelDelta = this.speedKmh - this.prevSpeedKmh;
     const isSprinting = this.boostTimer > 0 || this.effort >= 74 || this.speedKmh >= 13.5 || accelDelta > 0.25;
-    const isWalking = this.speedKmh < WALK_TO_JOG_SPEED_KMH;
+    this.isPowerHiking = dyn.isPowerHiking;
+    const isWalking = shouldPowerHike(playerElev.gradePct, this.speedKmh, this.effort <= 15);
 
     // Update dynamic weather atmosphere along race distance & altitude
     this.weatherState = evaluateWeatherState(
@@ -2581,6 +3623,23 @@ export class ThreeRaceEngine {
     this.applyWeatherEnvironment(false);
     const rainWetGround = this.weatherState.rainWeight > 0.42;
 
+    // Evaluate steep downhill speed-vs-stumble risk & braking state (gradePct < -10%)
+    const playerShoeBonus = getEquipmentById(this.inventory.equippedShoesId)?.shoeBonus ?? 0;
+    const downhillRisk = computeDownhillRisk({
+      gradePct: playerElev.gradePct,
+      speedKmh: this.speedKmh,
+      effort: this.effort,
+      terrain: currentTerrain,
+      shoeBonus: playerShoeBonus,
+      descentStat: this.character.terrains.descente,
+      resistanceStat: this.character.physical.resistant,
+      rainIntensity: this.weatherState.rainWeight,
+    });
+    const riskSmooth = 1 - Math.exp(-7.5 * dt);
+    this.descentRisk += (downhillRisk.riskIndex - this.descentRisk) * riskSmooth;
+    if (downhillRisk.riskIndex === 0 && this.descentRisk < 0.02) this.descentRisk = 0;
+    this.isBraking = downhillRisk.isBraking;
+
     // Advance GPU foliage wind uniforms (2 float writes/frame -> zero CPU cost for all grass, ferns & pines!)
     const targetWind = computeWindStrengthForWeather(
       this.weatherState.rainWeight,
@@ -2591,14 +3650,16 @@ export class ThreeRaceEngine {
     this.windUniforms.uWindStrength.value +=
       (targetWind - this.windUniforms.uWindStrength.value) * Math.min(1, dt * 2.5);
 
-    // Update procedural Web Audio ambient wind-in-trees + stamina-responsive runner breathing
+    // Update procedural Web Audio ambient wind-in-trees + slope/stamina-responsive runner breathing
     soundEngine.updateRaceAmbience(dt, {
       energy: this.energy,
       effort: this.effort,
       speedKmh: this.speedKmh,
+      gradePct: playerElev.gradePct,
       windStrength: this.windUniforms.uWindStrength.value,
       rainWeight: this.weatherState.rainWeight,
       biome: this.race.biome,
+      progress: this.progress,
     });
 
     this.footstepAccum += dt * (this.speedKmh / 4.2);
@@ -2616,9 +3677,10 @@ export class ThreeRaceEngine {
         this.playerFootSide,
         {
           speedKmh: this.speedKmh,
-          isWalking,
+          isWalking: isWalking && !this.isBraking,
           isSprinting,
           isStumbling: this.stumbleSlowTimer > 0,
+          isBraking: this.isBraking,
           terrain: currentTerrain,
           inMud: Boolean(seg.hasMud || rainWetGround),
           overRiver: Boolean(seg.hasRiver),
@@ -2626,9 +3688,21 @@ export class ThreeRaceEngine {
       );
     }
 
+    // Steep downhill overspeed stumble hazard (gradePct < -10%): bombing too fast triggers Jogging Stumble (-55% speed)
+    if (
+      this.downhillSlipCooldown <= 0 &&
+      this.stumbleSlowTimer <= 0 &&
+      downhillRisk.stumbleRatePerSec > 0
+    ) {
+      if (Math.random() < 1 - Math.exp(-downhillRisk.stumbleRatePerSec * dt)) {
+        this.downhillSlipCooldown = 2.8;
+        this.energy = Math.max(0, this.energy - 1.8);
+        this.triggerPlayerStumble('descent');
+      }
+    }
+
     // Rain gameplay impact: slightly elevated wet-trail slip risk on sharp corners or fast descents
     if (this.rainSlipCooldown <= 0 && this.stumbleSlowTimer <= 0 && this.weatherState.rainWeight >= 0.25) {
-      const playerShoeBonus = getEquipmentById(this.inventory.equippedShoesId)?.shoeBonus ?? 0;
       const slipRatePerSec = computeRainSlipRiskPerSec({
         rainIntensity: this.weatherState.rainWeight,
         speedKmh: this.speedKmh,
@@ -2645,19 +3719,31 @@ export class ThreeRaceEngine {
       }
     }
 
-    // Trail obstacle collision detection for player -> triggers Jogging Stumble animation & slowdown!
-    if (this.obstacleCooldown <= 0 && this.obstacles.length > 0) {
-      for (let oi = 0; oi < this.obstacles.length; oi++) {
-        const obs = this.obstacles[oi];
-        const dSeg = (obs.progress - this.progress) * this.segments.length;
-        if (dSeg < -0.45) continue;
-        if (dSeg > 0.55) break;
-        if (Math.abs(this.playerX - obs.laneX) < obs.halfWidth) {
-          this.obstacleCooldown = 1.45;
-          this.energy = Math.max(0, this.energy - 2.4);
-          this.triggerPlayerStumble('obstacle');
-          break;
-        }
+    // Sync playerGroup 3D world position BEFORE obstacle collision so player and AI use the EXACT same
+    // world-space (root.position.x, root.position.z, radius ~0.5m) collider check!
+    {
+      const pSampleNow = this.samplePathAtProgress(this.progress);
+      const pLatNow = this.playerX * (TOTAL_TRACK_HALF_W * 0.88);
+      const pxNow = pSampleNow.x + pSampleNow.rx * pLatNow;
+      const pzNow = pSampleNow.z + pSampleNow.rz * pLatNow;
+      const pyNow = this.getTerrainHeight(pxNow, pzNow);
+      this.playerRig.root.position.set(pxNow, pyNow, pzNow);
+      this.playerRig.root.rotation.y = -pSampleNow.yaw;
+    }
+
+    // Unified world-space trail obstacle collision for player (identical function & 0.5m radius as AI!)
+    if (this.obstacleCooldown <= 0 && this.obstacles.length > 0 && this.progress < 1.0) {
+      const hitObstacle = findCollidingObstacle(
+        this.playerRig.root.position.x,
+        this.playerRig.root.position.z,
+        this.obstacles,
+        RUNNER_OBSTACLE_RADIUS_M,
+      );
+      if (hitObstacle) {
+        this.obstacleCooldown = OBSTACLE_IMMUNITY_SECONDS;
+        this.energy = Math.max(0, this.energy - 2.4);
+        this.triggerPlayerStumble('obstacle');
+        this.speedKmh = applySurfaceAndStumbleModifiers(dyn.speedKmh, Boolean(seg.hasMud), true);
       }
     }
 
@@ -2748,8 +3834,12 @@ export class ThreeRaceEngine {
       const lateralStep = Math.max(-2.1 * dt, Math.min(2.1 * dt, (b.targetLaneX - b.laneX) * 2.2 * dt));
       b.laneX = Math.max(-0.88, Math.min(0.88, b.laneX + lateralStep));
 
-      // Exact same dynamics & modifiers as the player (using calibrated continuous cubic slope)
+      // Exact same dynamics & modifiers as the player (using calibrated continuous cubic slope & exact gradePct)
       const bElev = sampleElevationAtProgress(this.elevationProfile, b.progress);
+      // Cautious AI pacing on very steep technical descents to balance speed vs stumble risk
+      if (!b.recovering && bElev.gradePct < -13 && b.effort > 48) {
+        b.effort = Math.max(36, b.effort - 28 * dt);
+      }
       const bDyn = computeRunnerDynamics({
         character: b.character,
         inventory: b.inventory,
@@ -2757,6 +3847,7 @@ export class ThreeRaceEngine {
         energy: b.energy,
         terrain: bTerrain,
         slope: bElev.slopeNorm,
+        gradePct: bElev.gradePct,
         raceDistanceKm: this.race.distanceKm,
         boostTimer: b.boostTimer,
         boostStrength: b.boostStrength,
@@ -2771,40 +3862,83 @@ export class ThreeRaceEngine {
       b.energy = Math.max(0, Math.min(100, b.energy + bDyn.energyDeltaPerSec * dt));
       b.progress += this.targetBaseProgressPerSec * (b.speedKmh / 12.2) * dt;
       b.stridePhase += dt * (b.speedKmh * 1.12);
-      if (b.progress >= 1.0) {
-        b.rig.triggerVictory?.(b.progress * this.race.distanceKm, this.race.distanceKm);
+      if (b.progress >= 1.0 && !this.hasWon && this.winnerBotId === null) {
+        this.winnerBotId = b.id;
+        b.rig.setHasWon?.(true);
+        b.rig.triggerVictory?.(b.progress * this.race.distanceKm, this.race.distanceKm, 1);
       }
 
-      // Exact same trail obstacle collision check for AI runners
-      if (b.obstacleCooldown <= 0 && b.progress > 0.005 && this.obstacles.length > 0) {
-        for (let oi = 0; oi < this.obstacles.length; oi++) {
-          const obs = this.obstacles[oi];
-          const dSeg = (obs.progress - b.progress) * this.segments.length;
-          if (dSeg < -0.45) continue;
-          if (dSeg > 0.55) break;
-          if (Math.abs(b.laneX - obs.laneX) < obs.halfWidth) {
-            b.obstacleCooldown = 1.45;
-            b.stumbleSlowTimer = Math.max(b.stumbleSlowTimer, 0.85);
-            b.energy = Math.max(0, b.energy - 2.4);
-            b.rig.triggerStumble?.();
-            if (b.rig.root.visible) {
-              this.trailParticles.emitStumbleBurst(
-                b.rig.root.position,
-                -b.rig.root.rotation.y,
-                bTerrain,
-                Boolean(bSeg.hasMud),
-                Boolean(bSeg.hasRiver),
-                b.speedKmh,
-              );
-            }
-            break;
+      // Sync AI runner 3D world position BEFORE obstacle check so player & AI share the exact same world-space collision test!
+      if (b.progress > 0.005 && b.progress < 1.0) {
+        const bsNow = this.samplePathAtProgress(b.progress);
+        const bLatNow = b.laneX * (TOTAL_TRACK_HALF_W * 0.88);
+        const bxNow = bsNow.x + bsNow.rx * bLatNow;
+        const bzNow = bsNow.z + bsNow.rz * bLatNow;
+        const byNow = this.getTerrainHeight(bxNow, bzNow);
+        b.rig.root.position.set(bxNow, byNow, bzNow);
+        b.rig.root.rotation.y = -bsNow.yaw;
+      }
+
+      // Exact same unified world-space obstacle collision check for AI runners (0.5m radius, 1.5s slow, 2.5s immunity)
+      if (b.obstacleCooldown <= 0 && b.progress > 0.005 && b.progress < 1.0 && this.obstacles.length > 0) {
+        const bHit = findCollidingObstacle(
+          b.rig.root.position.x,
+          b.rig.root.position.z,
+          this.obstacles,
+          RUNNER_OBSTACLE_RADIUS_M,
+        );
+        if (bHit) {
+          b.obstacleCooldown = OBSTACLE_IMMUNITY_SECONDS;
+          b.stumbleSlowTimer = Math.max(b.stumbleSlowTimer, OBSTACLE_STUMBLE_SLOW_SECONDS);
+          b.energy = Math.max(0, b.energy - 2.4);
+          b.speedKmh = applySurfaceAndStumbleModifiers(bDyn.speedKmh, Boolean(bSeg.hasMud), true);
+          b.rig.triggerStumble?.();
+          if (b.rig.root.visible) {
+            this.trailParticles.emitStumbleBurst(
+              b.rig.root.position,
+              -b.rig.root.rotation.y,
+              bTerrain,
+              Boolean(bSeg.hasMud),
+              Boolean(bSeg.hasRiver),
+              b.speedKmh,
+            );
+          }
+        }
+      }
+
+      // Exact same steep downhill stumble risk for AI runners (gradePct < -10%)
+      const bShoeBonus = getEquipmentById(b.inventory.equippedShoesId)?.shoeBonus ?? 0;
+      const bDownhill = computeDownhillRisk({
+        gradePct: bElev.gradePct,
+        speedKmh: b.speedKmh,
+        effort: b.effort,
+        terrain: bTerrain,
+        shoeBonus: bShoeBonus,
+        descentStat: b.character.terrains.descente,
+        resistanceStat: b.character.physical.resistant,
+        rainIntensity: this.weatherState.rainWeight,
+      });
+      if (b.rainSlipCooldown <= 0 && b.stumbleSlowTimer <= 0 && b.progress > 0.005 && bDownhill.stumbleRatePerSec > 0) {
+        if (Math.random() < 1 - Math.exp(-bDownhill.stumbleRatePerSec * dt)) {
+          b.rainSlipCooldown = 3.0;
+          b.stumbleSlowTimer = Math.max(b.stumbleSlowTimer, 1.05);
+          b.energy = Math.max(0, b.energy - 1.8);
+          b.rig.triggerStumble?.();
+          if (b.rig.root.visible) {
+            this.trailParticles.emitStumbleBurst(
+              b.rig.root.position,
+              -b.rig.root.rotation.y,
+              bTerrain,
+              Boolean(bSeg.hasMud || rainWetGround),
+              Boolean(bSeg.hasRiver),
+              b.speedKmh,
+            );
           }
         }
       }
 
       // Exact same rain wet-ground slip rule for AI competitors
       if (b.rainSlipCooldown <= 0 && b.stumbleSlowTimer <= 0 && b.progress > 0.005 && this.weatherState.rainWeight >= 0.25) {
-        const bShoeBonus = getEquipmentById(b.inventory.equippedShoesId)?.shoeBonus ?? 0;
         const bLatSpeed = dt > 1e-4 ? Math.abs(lateralStep / dt) : 0;
         const bSlipRate = computeRainSlipRiskPerSec({
           rainIntensity: this.weatherState.rainWeight,
@@ -2837,7 +3971,8 @@ export class ThreeRaceEngine {
       if (b.rig.root.visible) {
         const distSegs = (b.progress - this.progress) * this.segments.length;
         const bWet = Boolean(bSeg.hasMud || bSeg.hasRiver || rainWetGround);
-        if (distSegs > -2 && distSegs < 28 && (b.speedKmh >= WALK_TO_JOG_SPEED_KMH || b.stumbleSlowTimer > 0 || bWet)) {
+        const bWalking = shouldPowerHike(bElev.gradePct, b.speedKmh, b.effort <= 15);
+        if (distSegs > -2 && distSegs < 28 && (b.speedKmh >= WALK_TO_JOG_SPEED_KMH || b.stumbleSlowTimer > 0 || bWet || bDownhill.isBraking)) {
           b.footstepAccum += dt * (b.speedKmh / 5.0);
           if (b.footstepAccum >= 1) {
             b.footstepAccum -= 1;
@@ -2848,9 +3983,10 @@ export class ThreeRaceEngine {
               b.footSide,
               {
                 speedKmh: b.speedKmh,
-                isWalking: b.speedKmh < WALK_TO_JOG_SPEED_KMH,
+                isWalking: bWalking && !bDownhill.isBraking,
                 isSprinting: b.boostTimer > 0 || b.effort >= 74 || b.speedKmh >= 13.5,
                 isStumbling: b.stumbleSlowTimer > 0,
+                isBraking: bDownhill.isBraking,
                 terrain: bTerrain,
                 inMud: Boolean(bSeg.hasMud || rainWetGround),
                 overRiver: Boolean(bSeg.hasRiver),
@@ -2928,29 +4064,29 @@ export class ThreeRaceEngine {
     this.trailParticles.update(dt);
     this.syncWorldTransforms(dt, false);
 
-    // Check finish (Victory animation unlocks STRICTLY here when distance >= raceTotalDistance)
+    // Check finish: unlock Victory ONLY if rank === 1, start smooth 15-20m post-finish deceleration
+    // along the extended trail, and orbit the camera around the winner to celebrate!
     const distanceCoveredKm = this.progress * this.race.distanceKm;
     if (this.progress >= 1.0 && distanceCoveredKm >= this.race.distanceKm) {
-      this.progress = 1.0;
       this.finished = true;
+      this.finalRank = this.computeRank();
+      this.hasWon = this.finalRank === 1;
+      this.postFinishInitialSpeedKmh = Math.max(8, this.speedKmh);
+      this.postFinishCoastedM = 0;
+      this.postFinishTime = 0;
+      this.finishModalDispatched = false;
+      this.victoryOrbitAngle = 0;
+
       soundEngine.stopRaceAmbience();
-      this.playerRig.triggerVictory?.(distanceCoveredKm, this.race.distanceKm);
-      this.playerRig.updateAnimation?.(0.016, 0, false, 0, false, false);
-      const finalRank = this.computeRank();
-      soundEngine.playFinish(finalRank <= 10);
+      soundEngine.stopRaceMusic(true);
+      soundEngine.playFinish(this.finalRank <= 10);
+
+      if (this.hasWon) {
+        this.playerRig.setHasWon?.(true);
+        this.playerRig.triggerVictory?.(this.race.distanceKm, this.race.distanceKm, 1);
+      }
+      this.playerRig.update?.(0.016, this.speedKmh);
       this.pushHud(true);
-      this.onFinish({
-        raceId: this.race.id,
-        position: finalRank,
-        totalParticipants: this.totalParticipants,
-        timeSeconds: this.elapsedSeconds,
-        earnedMoney: 0,
-        earnedTickets: 0,
-        usedFreePass: this.usedFreePass,
-        powderUsed: this.powderUsed,
-        gelUsed: this.gelUsed,
-        didTopTen: finalRank <= 10,
-      });
       return;
     }
 
@@ -2958,6 +4094,145 @@ export class ThreeRaceEngine {
     if (this.hudTimer >= 0.08) {
       this.hudTimer = 0;
       this.pushHud(false);
+    }
+  }
+
+  /**
+   * Post-finish phase:
+   * - Decelerates the player smoothly over 15–20m along the +420m extended trail past the finish arch
+   * - Keeps calling runner.update(delta, speedKmh) (and mixer.update(delta)) continuously
+   * - Locks Victory animation whenever hasWon === true (rank === 1)
+   * - Smoothly orbits the camera around the runner to showcase the Victory celebration
+   */
+  private updatePostFinish(dt: number) {
+    this.postFinishTime += dt;
+    this.windUniforms.uTime.value += dt;
+    this.textures.riverTexture.offset.x += dt * 0.42;
+    if (this.seaBumpTexture) {
+      this.seaBumpTexture.offset.x += dt * 0.035;
+      this.seaBumpTexture.offset.y += dt * 0.018;
+    }
+    this.trailParticles.update(dt);
+
+    const decel = stepPostFinishDeceleration({
+      initialSpeedKmh: this.postFinishInitialSpeedKmh,
+      coastedM: this.postFinishCoastedM,
+      targetCoastM: POST_FINISH_COAST_DISTANCE_M,
+      dt,
+    });
+    this.postFinishCoastedM = decel.coastedM;
+    this.speedKmh = decel.speedKmh;
+
+    const finishTrackLenM = Math.max(120, this.finishSampleIdx * SEGMENT_LEN);
+    this.progress += decel.stepDistM / finishTrackLenM;
+    this.stridePhase += dt * (this.speedKmh * 1.12);
+
+    const pSample = this.samplePathAtProgress(this.progress);
+    const latOffset = this.playerX * (TOTAL_TRACK_HALF_W * 0.88);
+    const px = pSample.x + pSample.rx * latOffset;
+    const pz = pSample.z + pSample.rz * latOffset;
+    const py = this.getTerrainHeight(px, pz);
+
+    this.playerRig.root.position.set(px, py, pz);
+    this.playerRig.root.rotation.y = -pSample.yaw;
+
+    // Keep calling update(dt, speedKmh) so GLB AnimationMixer & procedural mannequin keep animating!
+    // When hasWon === true, runner locks strictly in Victory and NEVER returns to walk/jog.
+    if (this.playerRig.update) {
+      this.playerRig.update(dt, this.speedKmh);
+    } else if (this.playerRig.updateAnimation) {
+      this.playerRig.updateAnimation(dt, this.speedKmh, this.speedKmh < WALK_TO_JOG_SPEED_KMH, 0, false, false);
+    }
+
+    // Gently decelerate visible AI bots past the finish line and keep their AnimationMixers ticking
+    for (let i = 0; i < this.bots.length; i++) {
+      const b = this.bots[i];
+      if (!b.rig.root.visible) continue;
+      if (b.progress >= 1.0) {
+        b.speedKmh = Math.max(0, b.speedKmh - dt * 5.2);
+        b.progress += ((b.speedKmh / 3.6) * dt) / finishTrackLenM;
+      } else {
+        b.progress += this.targetBaseProgressPerSec * (b.speedKmh / 12.2) * dt;
+      }
+      const bs = this.samplePathAtProgress(b.progress);
+      const bLat = b.laneX * (TOTAL_TRACK_HALF_W * 0.88);
+      const bx = bs.x + bs.rx * bLat;
+      const bz = bs.z + bs.rz * bLat;
+      const by = this.getTerrainHeight(bx, bz);
+      b.rig.root.position.set(bx, by, bz);
+      b.rig.root.rotation.y = -bs.yaw;
+      if (b.rig.update) {
+        b.rig.update(dt, b.speedKmh);
+      } else if (b.rig.updateAnimation) {
+        b.rig.updateAnimation(dt, b.speedKmh, b.speedKmh < WALK_TO_JOG_SPEED_KMH, 0, false, false);
+      }
+    }
+
+    // Keep sun shadow frustum, sky dome, and weather aligned with coasting runner
+    this.sunLight.position.set(
+      px + this.sunDir.x * 62,
+      py + Math.max(24, this.sunDir.y * 78),
+      pz + this.sunDir.z * 62,
+    );
+    this.sunLight.target.position.set(px, py, pz - 12);
+    this.sunLight.target.updateMatrixWorld();
+    if (this.sky) {
+      this.sky.position.set(px, py, pz);
+    }
+    this.syncWeatherEffects(dt);
+
+    // Smooth camera behavior post-finish:
+    // - Victory (hasWon === true): gracefully pivot/orbit around the celebrating runner to a 3/4 front hero view!
+    // - Non-win finish: follow the runner smoothly to a calm stop past the arch.
+    if (this.hasWon) {
+      this.victoryOrbitAngle += dt * 0.62;
+      const orbitDist = 4.6;
+      // Start behind the runner (-tx, -tz) and sweep smoothly around to front-side celebration angle
+      const backAngle = Math.atan2(-pSample.tx, -pSample.tz);
+      const desiredAngle = backAngle + Math.min(Math.PI * 0.82, this.victoryOrbitAngle) + Math.sin(Math.max(0, this.victoryOrbitAngle - Math.PI * 0.82) * 0.6) * 0.35;
+      const camRawX = px + Math.sin(desiredAngle) * orbitDist;
+      const camRawZ = pz + Math.cos(desiredAngle) * orbitDist;
+      const minSafeY = this.getTerrainHeight(camRawX, camRawZ) + 0.85;
+      const camRawY = Math.max(minSafeY, py + 1.85);
+      _vecA.set(camRawX, camRawY, camRawZ);
+      _vecB.set(px, py + 1.12, pz);
+    } else {
+      const camRawX = px - pSample.tx * 5.2;
+      const camRawZ = pz - pSample.tz * 5.2;
+      const minSafeY = this.getTerrainHeight(camRawX, camRawZ) + 0.9;
+      const camRawY = Math.max(minSafeY, py + 2.1);
+      _vecA.set(camRawX, camRawY, camRawZ);
+      _vecB.set(px + pSample.tx * 5.5, py + 1.15, pz + pSample.tz * 5.5);
+    }
+
+    const k = 1 - Math.exp(-4.2 * dt);
+    this.currentCamPos.lerp(_vecA, k);
+    this.currentCamLook.lerp(_vecB, k);
+    this.camera.position.copy(this.currentCamPos);
+    this.camera.lookAt(this.currentCamLook);
+
+    this.hudTimer += dt;
+    if (this.hudTimer >= 0.1) {
+      this.hudTimer = 0;
+      this.pushHud(true);
+    }
+
+    // Dispatch the race-finished summary modal once the player has seen the coast-down & Victory celebration
+    const celebrationLeadSec = this.hasWon ? 2.6 : 1.9;
+    if (!this.finishModalDispatched && this.postFinishTime >= celebrationLeadSec) {
+      this.finishModalDispatched = true;
+      this.onFinish({
+        raceId: this.race.id,
+        position: this.finalRank,
+        totalParticipants: this.totalParticipants,
+        timeSeconds: this.elapsedSeconds,
+        earnedMoney: 0,
+        earnedTickets: 0,
+        usedFreePass: this.usedFreePass,
+        powderUsed: this.powderUsed,
+        gelUsed: this.gelUsed,
+        didTopTen: this.finalRank <= 10,
+      });
     }
   }
 
@@ -2972,8 +4247,14 @@ export class ThreeRaceEngine {
 
     this.playerRig.root.position.set(px, py, pz);
     this.playerRig.root.rotation.y = -pSample.yaw;
-    const playerWalking = this.speedKmh < WALK_TO_JOG_SPEED_KMH;
-    if (this.playerRig.isGltf && this.playerRig.updateAnimation) {
+    const playerSeg = this.segments[pSample.segIdx] ?? this.segments[0];
+    const playerCurveLean = THREE.MathUtils.clamp(
+      -(playerSeg?.curve ?? 0) * 0.11 - this.playerVx * 0.045,
+      -0.16,
+      0.16,
+    );
+    const playerWalking = shouldPowerHike(playerElev.gradePct, this.speedKmh, this.effort <= 15);
+    if (this.playerRig.updateAnimation) {
       this.playerRig.updateAnimation(
         dt,
         this.speedKmh,
@@ -2981,6 +4262,7 @@ export class ThreeRaceEngine {
         playerElev.slopeNorm,
         this.boostTimer > 0,
         this.hydrationTimer > 0,
+        playerCurveLean,
       );
     } else {
       this.playerRig.updatePose(
@@ -2989,17 +4271,17 @@ export class ThreeRaceEngine {
         playerElev.slopeNorm,
         this.boostTimer > 0,
         this.hydrationTimer > 0,
+        playerCurveLean,
       );
     }
 
     // Update every AI bot transform and animation mixer each frame so no runner freezes in T-pose
     for (let i = 0; i < this.bots.length; i++) {
       const b = this.bots[i];
-      const botWalking = b.speedKmh < WALK_TO_JOG_SPEED_KMH;
       // Never clamp bots with negative progress onto progress = 0 (which stacks them inside the player!)
-      if (b.progress <= 0.002 || b.progress > 1.04) {
+      if (b.progress <= 0.002 || b.progress > 1.12) {
         b.rig.root.visible = false;
-        if (b.rig.isGltf && b.rig.update) {
+        if (b.rig.update) {
           b.rig.update(dt, b.speedKmh);
         }
         continue;
@@ -3007,25 +4289,32 @@ export class ThreeRaceEngine {
       const distAhead = Math.abs(b.progress - this.progress) * this.segments.length;
       if (distAhead > 44) {
         b.rig.root.visible = false;
-        if (b.rig.isGltf && b.rig.update) {
+        if (b.rig.update) {
           b.rig.update(dt, b.speedKmh);
         }
         continue;
       }
       b.rig.root.visible = true;
-      const bProg = Math.max(0, Math.min(1, b.progress));
+      const bProg = Math.max(0, b.progress);
       const bs = this.samplePathAtProgress(bProg);
-      const bElev = sampleElevationAtProgress(this.elevationProfile, bProg);
+      const bSeg = this.segments[bs.segIdx] ?? this.segments[0];
+      const bElev = sampleElevationAtProgress(this.elevationProfile, Math.min(1, bProg));
+      const botWalking = shouldPowerHike(bElev.gradePct, b.speedKmh, b.effort <= 15);
+      const botCurveLean = THREE.MathUtils.clamp(
+        -(bSeg?.curve ?? 0) * 0.11 - (b.targetLaneX - b.laneX) * 0.09,
+        -0.15,
+        0.15,
+      );
       const bLat = b.laneX * (TOTAL_TRACK_HALF_W * 0.88);
       const bx = bs.x + bs.rx * bLat;
       const bz = bs.z + bs.rz * bLat;
       const by = this.getTerrainHeight(bx, bz);
       b.rig.root.position.set(bx, by, bz);
       b.rig.root.rotation.y = -bs.yaw;
-      if (b.rig.isGltf && b.rig.updateAnimation) {
-        b.rig.updateAnimation(dt, b.speedKmh, botWalking, bElev.slopeNorm, false, false);
+      if (b.rig.updateAnimation) {
+        b.rig.updateAnimation(dt, b.speedKmh, botWalking, bElev.slopeNorm, false, false, botCurveLean);
       } else {
-        b.rig.updatePose(b.stridePhase, botWalking, bElev.slopeNorm, false, false);
+        b.rig.updatePose(b.stridePhase, botWalking, bElev.slopeNorm, false, false, botCurveLean);
       }
     }
 
@@ -3057,44 +4346,58 @@ export class ThreeRaceEngine {
     }
 
     // Smooth slope-reactive chase camera:
-    //  - Steep climb: lowers camera & pitches up to clearly showcase the rising trail ahead
-    //  - Descent: elevates camera & pitches down to reveal the plunging trail below
+    //  - Steep climb: pulls slightly closer, lowers camera & tilts upward to frame the towering wall ahead
+    //  - High-speed steep descent: elevates camera, widens FOV smoothly & adds rhythmic footstep impact shake
     const isPano = this.cameraMode === 'panorama';
-    const worldTrackLen = Math.max(120, this.segments.length * SEGMENT_LEN);
+    const worldTrackLen = Math.max(120, this.finishSampleIdx * SEGMENT_LEN);
     const aheadSample1 = sampleElevationAtProgress(
       this.elevationProfile,
-      Math.min(1, this.progress + 18 / worldTrackLen),
+      this.progress + 18 / worldTrackLen,
     );
     const aheadSample2 = sampleElevationAtProgress(
       this.elevationProfile,
-      Math.min(1, this.progress + 36 / worldTrackLen),
+      this.progress + 36 / worldTrackLen,
     );
     const blendedGrade =
-      playerElev.gradePct * 0.32 + aheadSample1.gradePct * 0.43 + aheadSample2.gradePct * 0.25;
+      playerElev.gradePct * 0.34 + aheadSample1.gradePct * 0.42 + aheadSample2.gradePct * 0.24;
     if (snap) {
       this.smoothedCamGrade = blendedGrade;
     } else {
       const gk = 1 - Math.exp(-3.4 * dt);
       this.smoothedCamGrade += (blendedGrade - this.smoothedCamGrade) * gk;
     }
-    const camSlopeAdj = computeSlopeCameraAdjustment(this.smoothedCamGrade);
+    const downhillJuice = computeDownhillCameraJuice(this.smoothedCamGrade, this.speedKmh);
 
-    const backDist = isPano ? 9.6 : 6.8;
-    const camHeight = (isPano ? 4.4 : 2.6) + camSlopeAdj.heightOffset * (isPano ? 0.78 : 1.0);
-    const aheadDist = isPano ? 17 : 10.5;
+    // Dynamic FOV expansion during high-speed steep descents
+    const targetFovDelta = isPano ? downhillJuice.fovDelta * 0.5 : downhillJuice.fovDelta;
+    if (snap) {
+      this.smoothedFovDelta = targetFovDelta;
+    } else {
+      this.smoothedFovDelta += (targetFovDelta - this.smoothedFovDelta) * (1 - Math.exp(-4.2 * dt));
+    }
+    const desiredFov = this.baseFov + this.smoothedFovDelta;
+    if (Math.abs(this.camera.fov - desiredFov) > 0.04) {
+      this.camera.fov = desiredFov;
+      this.camera.updateProjectionMatrix();
+    }
 
-    const camRawX = px - pSample.tx * backDist;
-    const camRawZ = pz - pSample.tz * backDist;
+    const previewAheadDist = isPano ? 16.5 : 11.2;
+    const lookSample = this.samplePathAtProgress(this.progress + previewAheadDist / worldTrackLen);
+    const camFrame = computeChaseCameraFraming({
+      gradePct: this.smoothedCamGrade,
+      isPanorama: isPano,
+      playerY: py,
+      aheadTrailY: lookSample.y,
+      slopeTangentY: pSample.ty,
+    });
+
+    const camRawX = px - pSample.tx * camFrame.backDist;
+    const camRawZ = pz - pSample.tz * camFrame.backDist;
     const minSafeCamY = this.getTerrainHeight(camRawX, camRawZ) + 0.95;
-    const camRawY = Math.max(minSafeCamY, py + camHeight - pSample.ty * 1.15);
+    const camRawY = Math.max(minSafeCamY, py + camFrame.camHeight - pSample.ty * 0.55);
     _vecA.set(camRawX, camRawY, camRawZ);
 
-    const lookSample = this.samplePathAtProgress(Math.min(1, this.progress + aheadDist / worldTrackLen));
-    const lookY =
-      lookSample.y +
-      (isPano ? 1.15 : 0.1) +
-      camSlopeAdj.lookYOffset * (isPano ? 0.85 : 1.0);
-    _vecB.set(lookSample.x + pSample.rx * (this.playerX * 0.9), lookY, lookSample.z);
+    _vecB.set(lookSample.x + pSample.rx * (this.playerX * 0.9), camFrame.lookY, lookSample.z);
 
     if (snap) {
       this.currentCamPos.copy(_vecA);
@@ -3111,6 +4414,12 @@ export class ThreeRaceEngine {
       _camTargetPos.x += (Math.random() - 0.5) * shakeAmt;
       _camTargetPos.y += (Math.random() - 0.5) * shakeAmt;
     }
+    // Rhythmic stride-impact micro-shake when charging down steep descents at high speed
+    if (!snap && downhillJuice.strideShakeAmp > 0.002) {
+      const impactPulse = Math.pow(Math.abs(Math.sin(this.stridePhase)), 3);
+      _camTargetPos.y -= impactPulse * downhillJuice.strideShakeAmp;
+      _camTargetPos.x += Math.cos(this.stridePhase) * downhillJuice.strideShakeAmp * 0.45;
+    }
     _camLookAt.copy(this.currentCamLook);
 
     this.camera.position.copy(_camTargetPos);
@@ -3121,18 +4430,19 @@ export class ThreeRaceEngine {
     if (!force && !this.running) return;
     const seg = this.segments[this.getCurrentSegmentIndex()];
     const currentLane = this.getCurrentLane();
-    const elev = sampleElevationAtProgress(this.elevationProfile, this.progress);
+    const elev = sampleElevationAtProgress(this.elevationProfile, Math.min(1, this.progress));
     const climbedGainM = Math.min(
       this.race.elevationGainM,
       Math.max(0, Math.round(elev.cumulativeGainM)),
     );
+    const walking = shouldPowerHike(elev.gradePct, this.speedKmh, this.effort <= 15);
     this.onHudUpdate({
       elapsedSeconds: this.elapsedSeconds,
       durationSeconds: this.race.durationSeconds,
       distanceKm: Math.min(this.race.distanceKm, this.progress * this.race.distanceKm),
       totalDistanceKm: this.race.distanceKm,
       progress: Math.min(1, this.progress),
-      position: this.computeRank(),
+      position: this.finished ? this.finalRank : this.computeRank(),
       totalParticipants: this.totalParticipants,
       energy: Math.round(this.energy),
       effort: Math.round(this.effort),
@@ -3140,6 +4450,7 @@ export class ThreeRaceEngine {
       currentTerrain: seg.lanes[currentLane],
       laneTerrains: seg.lanes,
       currentLane,
+      laneX: this.targetLaneX ?? this.playerX,
       slope: elev.slopeNorm,
       gradePct: elev.gradePct,
       altitudeM: elev.altitudeM,
@@ -3147,9 +4458,10 @@ export class ThreeRaceEngine {
       totalGainM: this.race.elevationGainM,
       inMud: Boolean(seg.hasMud),
       overRiver: Boolean(seg.hasRiver),
-      isWalking: this.speedKmh < WALK_TO_JOG_SPEED_KMH,
-      animState: this.playerRig.getAnimState?.() ?? (this.speedKmh < WALK_TO_JOG_SPEED_KMH ? 'walk' : 'jog'),
+      isWalking: walking,
+      animState: this.playerRig.getAnimState?.() ?? (walking ? 'walk' : 'jog'),
       boostTimer: this.boostTimer,
+      activeBoostKind: this.boostTimer > 0 ? this.activeBoostKind : null,
       hydrationTimer: this.hydrationTimer,
       hydrationChargesLeft: this.hydrationChargesLeft,
       hydrationMaxCharges: this.hydrationMaxCharges,
@@ -3160,6 +4472,9 @@ export class ThreeRaceEngine {
       weatherLabel: this.weatherState.label,
       rainIntensity: this.weatherState.rainWeight,
       slippedFlash: this.slippedFlash,
+      descentRisk: this.descentRisk,
+      isBraking: this.isBraking,
+      isPowerHiking: this.isPowerHiking,
     });
   }
 }

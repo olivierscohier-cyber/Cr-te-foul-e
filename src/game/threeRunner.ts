@@ -29,6 +29,8 @@ export interface Runner3DOptions {
   initialPhaseOffset?: number;
 }
 
+export const CROSSFADE_DURATION_SEC = 0.35;
+
 export interface Runner3DRig {
   root: THREE.Group;
   hipsPivot: THREE.Group;
@@ -54,15 +56,30 @@ export interface Runner3DRig {
     slope: number,
     boostActive: boolean,
     hydroActive: boolean,
+    curveLean?: number,
   ) => void;
   triggerStumble?: () => void;
-  triggerVictory?: (distanceKm: number, totalDistanceKm: number) => boolean;
+  triggerVictory?: (distanceKm: number, totalDistanceKm: number, rank?: number) => boolean;
+  setHasWon?: (won: boolean) => void;
+  getHasWon?: () => boolean;
   getAnimState?: () => 'walk' | 'jog' | 'stumble' | 'victory';
-  updatePose: (phase: number, walking: boolean, slope: number, boostActive: boolean, hydroActive: boolean) => void;
+  updatePose: (
+    phase: number,
+    walking: boolean,
+    slope: number,
+    boostActive: boolean,
+    hydroActive: boolean,
+    curveLean?: number,
+  ) => void;
   dispose: () => void;
 }
 
-export function createBibTexture(bibText: string, accentHex = '#d9532f'): THREE.CanvasTexture {
+export function createBibTexture(bibText: string, accentHex = '#d9532f'): THREE.Texture {
+  if (typeof document === 'undefined') {
+    const tex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    tex.needsUpdate = true;
+    return tex;
+  }
   const c = document.createElement('canvas');
   c.width = 256;
   c.height = 160;
@@ -205,17 +222,23 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
   };
 
   // Soft contact shadow grounded at y = 0.02 with smooth radial fade
-  const shCanvas = document.createElement('canvas');
-  shCanvas.width = 64;
-  shCanvas.height = 64;
-  const shCtx = shCanvas.getContext('2d')!;
-  const shGrad = shCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
-  shGrad.addColorStop(0, 'rgba(11,18,21,0.48)');
-  shGrad.addColorStop(0.55, 'rgba(11,18,21,0.22)');
-  shGrad.addColorStop(1, 'rgba(11,18,21,0)');
-  shCtx.fillStyle = shGrad;
-  shCtx.fillRect(0, 0, 64, 64);
-  const shTex = new THREE.CanvasTexture(shCanvas);
+  let shTex: THREE.Texture;
+  if (typeof document !== 'undefined') {
+    const shCanvas = document.createElement('canvas');
+    shCanvas.width = 64;
+    shCanvas.height = 64;
+    const shCtx = shCanvas.getContext('2d')!;
+    const shGrad = shCtx.createRadialGradient(32, 32, 4, 32, 32, 30);
+    shGrad.addColorStop(0, 'rgba(11,18,21,0.48)');
+    shGrad.addColorStop(0.55, 'rgba(11,18,21,0.22)');
+    shGrad.addColorStop(1, 'rgba(11,18,21,0)');
+    shCtx.fillStyle = shGrad;
+    shCtx.fillRect(0, 0, 64, 64);
+    shTex = new THREE.CanvasTexture(shCanvas);
+  } else {
+    shTex = new THREE.DataTexture(new Uint8Array([11, 18, 21, 120]), 1, 1);
+    shTex.needsUpdate = true;
+  }
   localTextures.push(shTex);
 
   const shadowMat = trackMat(
@@ -517,19 +540,160 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     }
   }
 
-  const updatePose = (phase: number, walking: boolean, slope: number, boostActive: boolean, hydroActive: boolean) => {
+  // Full state machine on procedural fallback mannequin so obstacle stumble & Victory work identically without .glb!
+  let hasWon = false;
+  let stumbleTimer = 0;
+  const STUMBLE_ANIM_DURATION = 1.5;
+  let victoryTime = 0;
+  let internalPhase = opts.initialPhaseOffset ?? 0;
+  let activeState: 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
+
+  const triggerStumble = () => {
+    if (hasWon) return;
+    stumbleTimer = STUMBLE_ANIM_DURATION;
+    activeState = 'stumble';
+  };
+
+  const setHasWon = (won: boolean) => {
+    hasWon = won;
+    if (won) {
+      stumbleTimer = 0;
+      activeState = 'victory';
+    }
+  };
+
+  const triggerVictory = (distanceKm: number, totalDistanceKm: number, rank = 1): boolean => {
+    if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm && rank === 1)) {
+      return false;
+    }
+    hasWon = true;
+    stumbleTimer = 0;
+    activeState = 'victory';
+    return true;
+  };
+
+  const applyProceduralVictoryPose = (t: number) => {
+    const bounce = Math.abs(Math.sin(t * 4.4));
+    const sway = Math.sin(t * 2.6);
+    const armPump = Math.sin(t * 5.2);
+
+    // Joyful celebratory hops & proud upright chest
+    hipsPivot.position.y = 0.92 + bounce * 0.14;
+    hipsPivot.rotation.y = sway * 0.24;
+    hipsPivot.rotation.z = sway * 0.06;
+    torsoPivot.rotation.x = 0.08 + bounce * 0.06;
+    torsoPivot.rotation.y = -sway * 0.16;
+    torsoPivot.rotation.z = sway * 0.05;
+
+    // Celebratory bent-knee hop legs
+    leftLeg.thighPivot.rotation.x = -bounce * 0.34;
+    rightLeg.thighPivot.rotation.x = -bounce * 0.22;
+    leftLeg.kneePivot.rotation.x = 0.12 + bounce * 0.45;
+    rightLeg.kneePivot.rotation.x = 0.12 + bounce * 0.35;
+
+    // Both arms raised high overhead in triumphant V-cheer, pumping fists!
+    leftArm.shPivot.rotation.x = -2.65 - armPump * 0.22;
+    rightArm.shPivot.rotation.x = -2.65 + armPump * 0.22;
+    leftArm.shPivot.rotation.z = -0.34;
+    rightArm.shPivot.rotation.z = 0.34;
+    leftArm.elbowPivot.rotation.x = -0.35 - Math.max(0, armPump) * 0.25;
+    rightArm.elbowPivot.rotation.x = -0.35 - Math.max(0, -armPump) * 0.25;
+
+    headPivot.rotation.x = -0.14 - bounce * 0.08;
+    if (ponytailPivot) {
+      ponytailPivot.rotation.z = sway * 0.42;
+      ponytailPivot.rotation.x = 0.25 + bounce * 0.32;
+    }
+
+    if (auraRing) {
+      const mat = auraRing.material as THREE.MeshStandardMaterial;
+      mat.color.setHex(0xfbbf24);
+      mat.emissive.setHex(0xfbbf24);
+      mat.opacity = 0.72 + Math.sin(t * 6.0) * 0.18;
+      auraRing.visible = true;
+    }
+  };
+
+  const applyProceduralStumblePose = (phase: number, remaining: number) => {
+    const u = 1 - Math.max(0, Math.min(1, remaining / STUMBLE_ANIM_DURATION));
+    // Sharp initial forward lurch/imbalance tapering smoothly back to balance
+    const lurch = Math.sin(Math.min(1, u * 1.15) * Math.PI);
+    const wobble = Math.sin(u * Math.PI * 3.2) * (1 - u);
+    const s = Math.sin(phase);
+
+    // Drop hips & lurch torso sharply forward with off-balance twist
+    hipsPivot.position.y = 0.90 - lurch * 0.22 + Math.abs(Math.cos(phase)) * 0.04;
+    hipsPivot.rotation.y = wobble * 0.32;
+    hipsPivot.rotation.z = wobble * 0.18;
+
+    torsoPivot.rotation.x = -0.18 - lurch * 0.62;
+    torsoPivot.rotation.y = -wobble * 0.36;
+    torsoPivot.rotation.z = wobble * 0.24;
+
+    // Staggered awkward catching steps
+    leftLeg.thighPivot.rotation.x = s * 0.55 - lurch * 0.38;
+    rightLeg.thighPivot.rotation.x = -s * 0.45 + lurch * 0.22;
+    leftLeg.kneePivot.rotation.x = 0.35 + lurch * 0.72;
+    rightLeg.kneePivot.rotation.x = 0.28 + lurch * 0.55;
+
+    // Arms flailing outward & forward to catch balance!
+    leftArm.shPivot.rotation.x = -0.75 - lurch * 0.85 + wobble * 0.4;
+    rightArm.shPivot.rotation.x = -0.55 - lurch * 0.95 - wobble * 0.4;
+    leftArm.shPivot.rotation.z = -0.55 * lurch;
+    rightArm.shPivot.rotation.z = 0.55 * lurch;
+    leftArm.elbowPivot.rotation.x = -0.45 - lurch * 0.35;
+    rightArm.elbowPivot.rotation.x = -0.45 - lurch * 0.35;
+
+    headPivot.rotation.x = 0.36 * lurch;
+    if (ponytailPivot) {
+      ponytailPivot.rotation.z = wobble * 0.55;
+      ponytailPivot.rotation.x = 0.42 * lurch;
+    }
+  };
+
+  let smoothedCurveLean = 0;
+
+  const updatePose = (
+    phase: number,
+    walking: boolean,
+    slope: number,
+    boostActive: boolean,
+    hydroActive: boolean,
+    curveLean = 0,
+  ) => {
+    // Strictly lock Victory pose when hasWon === true (never return to walk or jog!)
+    if (hasWon) {
+      activeState = 'victory';
+      applyProceduralVictoryPose(victoryTime);
+      return;
+    }
+
+    if (stumbleTimer > 0) {
+      activeState = 'stumble';
+      applyProceduralStumblePose(phase, stumbleTimer);
+      return;
+    }
+
+    activeState = walking ? 'walk' : 'jog';
     const stride = walking ? 0.42 : 1.0;
     const s = Math.sin(phase);
     const c = Math.cos(phase);
+    const clampedLean = THREE.MathUtils.clamp(curveLean, -0.18, 0.18);
 
-    // Pelvis vertical bounce & subtle sway
+    // Reset lateral arm angles and apply natural athletic lateral body lean into trail curves
+    torsoPivot.rotation.z = clampedLean * 0.72;
+    leftArm.shPivot.rotation.z = 0;
+    rightArm.shPivot.rotation.z = 0;
+
+    // Pelvis vertical bounce & subtle sway + curve lean roll
     hipsPivot.position.y = 0.90 + Math.abs(c) * 0.065 * stride;
     hipsPivot.rotation.y = s * 0.12 * stride;
-    hipsPivot.rotation.z = -s * 0.04 * stride;
+    hipsPivot.rotation.z = -s * 0.04 * stride + clampedLean * 0.35;
 
-    // Pronounced athletic torso forward lean in climbs and subtle braking lean-back in descents
-    const slopeLean = slope >= 0 ? -slope * 0.30 : -slope * 0.24;
-    torsoPivot.rotation.x = THREE.MathUtils.clamp(-(0.11 * stride + 0.03) + slopeLean, -0.44, 0.22);
+    // Pronounced athletic torso forward lean in climbs (extra deep power-hike lean on steep walls)
+    const powerHikeExtra = walking && slope > 0.55 ? -Math.min(0.20, (slope - 0.55) * 0.25) : 0;
+    const slopeLean = slope >= 0 ? -slope * 0.32 + powerHikeExtra : -slope * 0.24;
+    torsoPivot.rotation.x = THREE.MathUtils.clamp(-(0.11 * stride + 0.03) + slopeLean, -0.58, 0.24);
     torsoPivot.rotation.y = -s * 0.16 * stride;
 
     // Leg swing (facing -Z, so negative X rotation swings thigh forward)
@@ -548,7 +712,7 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
 
     // Slight ponytail sway
     if (ponytailPivot) {
-      ponytailPivot.rotation.z = s * 0.28 * stride;
+      ponytailPivot.rotation.z = s * 0.28 * stride - clampedLean * 0.45;
       ponytailPivot.rotation.x = 0.18 + Math.abs(s) * 0.22 * stride;
     }
 
@@ -575,6 +739,52 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     }
   };
 
+  const updateAnimation = (
+    dt: number,
+    speedKmh: number,
+    walking = false,
+    slope = 0,
+    boostActive = false,
+    hydroActive = false,
+    curveLean = 0,
+  ) => {
+    const safeDt = Math.max(0, dt);
+    if (hasWon) {
+      victoryTime += safeDt;
+      activeState = 'victory';
+      smoothedCurveLean = 0;
+      applyProceduralVictoryPose(victoryTime);
+      return;
+    }
+    if (stumbleTimer > 0) {
+      stumbleTimer = Math.max(0, stumbleTimer - safeDt);
+    }
+    const leanAlpha = safeDt > 0 ? 1 - Math.exp(-8.5 * safeDt) : 1;
+    smoothedCurveLean += (THREE.MathUtils.clamp(curveLean, -0.18, 0.18) - smoothedCurveLean) * leanAlpha;
+    if (speedKmh <= 0.35 && stumbleTimer <= 0) {
+      // Calm post-finish standing recovery breathing pose (non-winner)
+      victoryTime += safeDt;
+      const breath = Math.sin(victoryTime * 2.8);
+      hipsPivot.position.y = 0.91 + breath * 0.012;
+      hipsPivot.rotation.set(0, 0, 0);
+      torsoPivot.rotation.set(-0.08 + breath * 0.02, 0, 0);
+      leftLeg.thighPivot.rotation.x = 0.06;
+      rightLeg.thighPivot.rotation.x = -0.06;
+      leftLeg.kneePivot.rotation.x = 0.12;
+      rightLeg.kneePivot.rotation.x = 0.12;
+      leftArm.shPivot.rotation.set(-0.18, 0, -0.14);
+      rightArm.shPivot.rotation.set(-0.18, 0, 0.14);
+      leftArm.elbowPivot.rotation.x = -0.55;
+      rightArm.elbowPivot.rotation.x = -0.55;
+      headPivot.rotation.x = 0.06;
+      activeState = 'walk';
+      return;
+    }
+    internalPhase += safeDt * Math.max(0.5, speedKmh) * 1.12;
+    const isWalking = walking || speedKmh < 6.5;
+    updatePose(internalPhase, isWalking, slope, boostActive, hydroActive, smoothedCurveLean);
+  };
+
   const dispose = () => {
     for (const gm of localGeoms) gm.dispose();
     for (const m of localMaterials) m.dispose();
@@ -597,6 +807,14 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     rightElbow: rightArm.elbowPivot,
     auraRing,
     isGltf: false,
+    update: (delta: number, speedKmh: number) =>
+      updateAnimation(delta, speedKmh, speedKmh < 6.5, 0, false, false),
+    updateAnimation,
+    triggerStumble,
+    triggerVictory,
+    setHasWon,
+    getHasWon: () => hasWon,
+    getAnimState: () => activeState,
     updatePose,
     dispose,
   };
@@ -942,25 +1160,52 @@ export function createGltfRunner3D(
   let stumbleTimer = 0;
   let victoryUnlocked = false;
   let activeState: 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
+  let currentAction: THREE.AnimationAction | null = runAction ?? walkAction ?? null;
+  let smoothedCurveLean = 0;
+
+  const crossFadeTo = (nextAction: THREE.AnimationAction | null, duration = CROSSFADE_DURATION_SEC) => {
+    if (!nextAction || nextAction === currentAction) return;
+    nextAction.enabled = true;
+    nextAction.setEffectiveWeight(1);
+    if (!nextAction.isRunning()) {
+      nextAction.reset();
+      nextAction.play();
+    }
+    if (currentAction) {
+      nextAction.crossFadeFrom(currentAction, duration, true);
+    }
+    currentAction = nextAction;
+  };
 
   const triggerStumble = () => {
     if (victoryUnlocked) return;
-    stumbleTimer = 0.85;
+    stumbleTimer = 1.5;
     activeState = 'stumble';
   };
 
-  const triggerVictory = (distanceKm: number, totalDistanceKm: number): boolean => {
-    if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm)) return false;
-    victoryUnlocked = true;
-    stumbleTimer = 0;
-    activeState = 'victory';
-    if (victoryAction) {
-      victoryAction.reset();
-      victoryAction.enabled = true;
-      victoryAction.setEffectiveTimeScale(1);
-      victoryAction.setEffectiveWeight(1);
-      victoryAction.play();
+  const setHasWon = (won: boolean) => {
+    victoryUnlocked = won;
+    if (won) {
+      stumbleTimer = 0;
+      activeState = 'victory';
+      if (victoryAction) {
+        victoryAction.reset();
+        victoryAction.setLoop(THREE.LoopRepeat, Infinity);
+        victoryAction.enabled = true;
+        victoryAction.setEffectiveTimeScale(1);
+        victoryAction.setEffectiveWeight(1);
+        victoryAction.play();
+        if (currentAction && currentAction !== victoryAction) {
+          victoryAction.crossFadeFrom(currentAction, CROSSFADE_DURATION_SEC, false);
+        }
+        currentAction = victoryAction;
+      }
     }
+  };
+
+  const triggerVictory = (distanceKm: number, totalDistanceKm: number, rank = 1): boolean => {
+    if (!(totalDistanceKm > 0 && distanceKm >= totalDistanceKm && rank === 1)) return false;
+    setHasWon(true);
     return true;
   };
 
@@ -971,26 +1216,27 @@ export function createGltfRunner3D(
     slope: number,
     boostActive: boolean,
     hydroActive: boolean,
+    curveLean = 0,
   ) => {
-    animTime += dt;
-    if (stumbleTimer > 0) stumbleTimer = Math.max(0, stumbleTimer - dt);
+    const safeDt = Math.max(0, dt);
+    animTime += safeDt;
+    if (stumbleTimer > 0) stumbleTimer = Math.max(0, stumbleTimer - safeDt);
 
     if (victoryUnlocked) {
       activeState = 'victory';
-      const blendLerp = Math.min(1, dt * 10.0);
       if (victoryAction) {
+        if (currentAction !== victoryAction) {
+          crossFadeTo(victoryAction, CROSSFADE_DURATION_SEC);
+        }
         if (!victoryAction.isRunning()) victoryAction.play();
         victoryAction.enabled = true;
-        victoryAction.setEffectiveWeight(THREE.MathUtils.lerp(victoryAction.getEffectiveWeight(), 1.0, blendLerp));
-        if (runAction) runAction.setEffectiveWeight(THREE.MathUtils.lerp(runAction.getEffectiveWeight(), 0, blendLerp));
-        if (walkAction) walkAction.setEffectiveWeight(THREE.MathUtils.lerp(walkAction.getEffectiveWeight(), 0, blendLerp));
       } else {
-        // Gentle celebratory slow-down pose when fallback mannequin has no victory clip
         if (runAction) runAction.setEffectiveTimeScale(0.35);
         if (walkAction) walkAction.setEffectiveTimeScale(0.35);
       }
       modelHolder.rotation.x = 0;
-      mixer.update(dt);
+      modelHolder.rotation.z *= safeDt > 0 ? Math.exp(-8 * safeDt) : 0;
+      mixer.update(safeDt);
       return;
     }
 
@@ -1005,26 +1251,29 @@ export function createGltfRunner3D(
     const shouldWalk = !isStumbling && (walking || speedKmh < 6.5);
     activeState = isStumbling ? 'stumble' : shouldWalk ? 'walk' : 'jog';
 
-    // Cross-blend Walk <-> Run smoothly based on the 6.5 km/h threshold
-    const runTarget = shouldWalk ? 0.0 : 1.0;
-    const blendLerp = Math.min(1, dt * 8.5);
-    if (runAction && walkAction) {
-      const wRun = THREE.MathUtils.lerp(runAction.getEffectiveWeight(), runTarget, blendLerp);
-      runAction.setEffectiveWeight(wRun);
-      walkAction.setEffectiveWeight(1.0 - wRun);
-      // Sync animation playback speed (timeScale) directly to actual speed in km/h!
+    // Smooth 0.35s crossFadeFrom between Walk <-> Run
+    const desiredAction = shouldWalk ? (walkAction ?? runAction) : (runAction ?? walkAction);
+    if (desiredAction && desiredAction !== currentAction) {
+      crossFadeTo(desiredAction, CROSSFADE_DURATION_SEC);
+    }
+    if (runAction) {
       runAction.timeScale = THREE.MathUtils.clamp(speedKmh / 11.4, 0.62, 1.85);
+    }
+    if (walkAction) {
       walkAction.timeScale = THREE.MathUtils.clamp(speedKmh / 5.4, 0.55, 1.45);
-    } else if (runAction) {
-      runAction.timeScale = THREE.MathUtils.clamp(speedKmh / 11.4, 0.5, 1.9);
     }
 
-    // Pronounced torso lean forward on climbs (-X) and subtle braking lean-back on descents (+X)
-    const stumblePitch = isStumbling ? Math.sin((stumbleTimer / 0.85) * Math.PI) * 0.30 : 0;
-    const targetSlopePitch = slope >= 0 ? -slope * 0.26 : -slope * 0.19;
-    modelHolder.rotation.x = THREE.MathUtils.clamp(targetSlopePitch, -0.28, 0.21) - stumblePitch;
+    // Pronounced torso lean forward on climbs (extra deep during uphill power-hiking) and natural lateral curve lean
+    const stumblePitch = isStumbling ? Math.sin((stumbleTimer / 1.5) * Math.PI) * 0.30 : 0;
+    const powerHikeExtra = shouldWalk && slope > 0.55 ? -Math.min(0.18, (slope - 0.55) * 0.22) : 0;
+    const targetSlopePitch = slope >= 0 ? -slope * 0.27 + powerHikeExtra : -slope * 0.19;
+    modelHolder.rotation.x = THREE.MathUtils.clamp(targetSlopePitch, -0.44, 0.22) - stumblePitch;
 
-    mixer.update(dt);
+    const leanAlpha = safeDt > 0 ? 1 - Math.exp(-8.5 * safeDt) : 1;
+    smoothedCurveLean += (THREE.MathUtils.clamp(curveLean, -0.18, 0.18) - smoothedCurveLean) * leanAlpha;
+    modelHolder.rotation.z = smoothedCurveLean;
+
+    mixer.update(safeDt);
 
     if (auraRing) {
       const mat = auraRing.material as THREE.MeshStandardMaterial;
@@ -1046,8 +1295,15 @@ export function createGltfRunner3D(
   };
 
   // Fallback stub in case anything calls updatePose directly
-  const updatePose = (_phase: number, walking: boolean, slope: number, boostActive: boolean, hydroActive: boolean) => {
-    updateAnimation(0, walking ? 5.5 : 11.5, walking, slope, boostActive, hydroActive);
+  const updatePose = (
+    _phase: number,
+    walking: boolean,
+    slope: number,
+    boostActive: boolean,
+    hydroActive: boolean,
+    curveLean = 0,
+  ) => {
+    updateAnimation(0, walking ? 5.5 : 11.5, walking, slope, boostActive, hydroActive, curveLean);
   };
 
   const emptyGroup = new THREE.Group();
@@ -1080,6 +1336,8 @@ export function createGltfRunner3D(
     updateAnimation,
     triggerStumble,
     triggerVictory,
+    setHasWon,
+    getHasWon: () => victoryUnlocked,
     getAnimState: () => activeState,
     updatePose,
     dispose,

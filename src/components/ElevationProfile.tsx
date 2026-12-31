@@ -17,10 +17,12 @@ const PAD_TOP = 6;
 const PAD_BOTTOM = 5;
 
 function slopeStrokeColor(gradePct: number, isLight: boolean): string {
+  if (gradePct >= 14) return '#dc2626'; // Extreme wall (+14%..+25%): intense vivid red
   if (gradePct >= 8.5) return '#ef4444'; // Steep climb: vivid red
   if (gradePct >= 2.2) return '#f97316'; // Moderate climb / false-flat: warm orange
-  if (gradePct <= -8.5) return '#38bdf8'; // Steep descent: alpine blue
-  if (gradePct <= -2.2) return '#22c55e'; // Moderate descent: trail green
+  if (gradePct <= -10) return '#8b5cf6'; // Technical steep descent (-10%..-22%): vivid blue-violet
+  if (gradePct <= -6) return '#38bdf8'; // Fast descent: alpine blue
+  if (gradePct <= -2.2) return '#22c55e'; // Gentle descent: trail green
   return isLight ? '#64748b' : 'rgba(226, 232, 240, 0.85)'; // Flat
 }
 

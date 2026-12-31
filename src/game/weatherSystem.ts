@@ -145,49 +145,63 @@ export function evaluateWeatherState(
   if (rainWeight >= sunWeight && rainWeight >= mistWeight) mood = 'trail_rain';
   else if (sunWeight >= mistWeight) mood = 'forest_sun';
 
-  // Misty morning fog: dense golden mist in low valleys that noticeably clears as the runner climbs
-  const biomeMistBoost = biome === 'forest' ? 1.08 : biome === 'alpine' ? 0.9 : 1.0;
-  const valleyFog = 0.0155 * biomeMistBoost;
-  const summitFog = 0.0042 * biomeMistBoost;
+  // Misty morning fog: gentle luminous morning haze in low valleys that clears cleanly as the runner climbs
+  const biomeMistBoost =
+    biome === 'forest' ? 1.12 : biome === 'alpine' ? 0.85 : biome === 'coastal' ? 0.68 : 1.0;
+  const valleyFog = 0.0052 * biomeMistBoost;
+  const summitFog = 0.0016 * biomeMistBoost;
   const mistFogDensity = lerp(valleyFog, summitFog, Math.pow(altitudeNorm, 0.75));
-  const sunFogDensity = biome === 'alpine' ? 0.0026 : 0.0031;
-  const rainFogDensity = 0.0112;
+  const sunFogDensity = biome === 'alpine' ? 0.0018 : biome === 'coastal' ? 0.0016 : 0.0023;
+  const rainFogDensity = 0.0096;
   const fogDensity =
     mistFogDensity * mistWeight + sunFogDensity * sunWeight + rainFogDensity * rainWeight;
 
-  // Color palettes for each realistic trail atmosphere
-  const mistFogHex = biome === 'alpine' ? 0xe5dfd5 : 0xe9d3b0;
-  const sunFogHex = biome === 'alpine' ? 0xd2e3f0 : 0xcfe1d8;
+  // Color palettes for each realistic trail atmosphere (bluish aerial perspective in sunlit mountains/coast)
+  const mistFogHex =
+    biome === 'alpine' ? 0xc7ddf2 : biome === 'coastal' ? 0xc2dff5 : 0xdde1d6;
+  const sunFogHex =
+    biome === 'alpine' ? 0xb8d6f0 : biome === 'coastal' ? 0xb4d9f4 : 0xc2d8e4;
   const rainFogHex = 0x465564;
   const fogColorHex = blendHex3(mistFogHex, mistWeight, sunFogHex, sunWeight, rainFogHex, rainWeight);
 
-  const skyTintHex = blendHex3(0xf2d7ae, mistWeight, 0xbcdcf2, sunWeight, 0x3b4957, rainWeight);
+  const skyTintHex = blendHex3(0xdce8f4, mistWeight, 0xb4d8f4, sunWeight, 0x3b4957, rainWeight);
 
-  // Sun geometry: positioned cleanly in the sky corridor opening above the trail so the halo shines through
-  const baseAzimuth = biome === 'alpine' ? 168 : biome === 'forest' ? 172 : 170;
-  const sunElevationDeg = 8.5 * mistWeight + 16.5 * sunWeight + 18.0 * rainWeight;
+  // Sun geometry: positioned cleanly in the sky corridor opening above the trail so raking light catches ground relief
+  const baseAzimuth =
+    biome === 'alpine' ? 164 : biome === 'coastal' ? 152 : biome === 'forest' ? 170 : 168;
+  const sunElevationDeg =
+    (biome === 'coastal' ? 16.5 : 12.5) * mistWeight +
+    (biome === 'coastal' ? 24.0 : 19.5) * sunWeight +
+    18.0 * rainWeight;
   const sunAzimuthDeg = (baseAzimuth - 6) * mistWeight + baseAzimuth * sunWeight + (baseAzimuth + 8) * rainWeight;
 
-  const sunColorHex = blendHex3(0xffb866, mistWeight, 0xfff1d2, sunWeight, 0x8ea3b6, rainWeight);
-  const sunIntensity = 2.95 * mistWeight + 3.55 * sunWeight + 1.05 * rainWeight;
+  const sunColorHex = blendHex3(0xffcf8c, mistWeight, 0xfff3d8, sunWeight, 0x8ea3b6, rainWeight);
+  const sunIntensity = 3.25 * mistWeight + 3.75 * sunWeight + 1.05 * rainWeight;
 
-  const hemiSkyHex = blendHex3(0xffdfb8, mistWeight, 0xc9e4ff, sunWeight, 0x5c7084, rainWeight);
-  const hemiGroundHex = blendHex3(0x5a4c35, mistWeight, 0x3a522c, sunWeight, 0x222b30, rainWeight);
-  const hemiIntensity = 0.85 * mistWeight + 1.02 * sunWeight + 0.72 * rainWeight;
+  const hemiSkyHex = blendHex3(0xd8e8fa, mistWeight, 0xc4e2ff, sunWeight, 0x5c7084, rainWeight);
+  const hemiGroundHex = blendHex3(
+    biome === 'coastal' ? 0x84765d : 0x5c4f38,
+    mistWeight,
+    biome === 'coastal' ? 0x6b7c5c : 0x3a522c,
+    sunWeight,
+    0x222b30,
+    rainWeight,
+  );
+  const hemiIntensity = 0.92 * mistWeight + 1.04 * sunWeight + 0.72 * rainWeight;
 
-  const fillColorHex = blendHex3(0xf0c28f, mistWeight, 0x8fc0eb, sunWeight, 0x62778c, rainWeight);
-  const fillIntensity = 0.45 * mistWeight + 0.56 * sunWeight + 0.44 * rainWeight;
+  const fillColorHex = blendHex3(0xbed8f2, mistWeight, 0x8fc0eb, sunWeight, 0x62778c, rainWeight);
+  const fillIntensity = 0.48 * mistWeight + 0.56 * sunWeight + 0.44 * rainWeight;
 
-  const exposure = 0.74 * mistWeight + 0.80 * sunWeight + 0.58 * rainWeight;
+  const exposure = 0.76 * mistWeight + 0.80 * sunWeight + 0.58 * rainWeight;
   // Lower IBL intensity during rain so wet trail reflects a moody stormy sky instead of bright white morning glare
-  const envIntensity = 0.54 * mistWeight + 0.62 * sunWeight + 0.38 * rainWeight;
+  const envIntensity = 0.56 * mistWeight + 0.62 * sunWeight + 0.38 * rainWeight;
 
   // Physical Sky addon uniforms (turbidity folded into mieCoefficient to avoid Three.js deprecation warning)
-  const skyTurbidity = 6.2 * mistWeight + 2.6 * sunWeight + 11.5 * rainWeight;
-  const skyRayleigh = 1.85 * mistWeight + 1.35 * sunWeight + 0.35 * rainWeight;
-  const skyMieCoefficient = 0.014 * mistWeight + 0.0045 * sunWeight + 0.022 * rainWeight;
-  const skyMieDirectionalG = 0.86 * mistWeight + 0.80 * sunWeight + 0.65 * rainWeight;
-  const skyCloudCoverage = 0.34 * mistWeight + 0.24 * sunWeight + 0.95 * rainWeight;
+  const skyTurbidity = 3.8 * mistWeight + 2.2 * sunWeight + 11.5 * rainWeight;
+  const skyRayleigh = 1.65 * mistWeight + 1.45 * sunWeight + 0.35 * rainWeight;
+  const skyMieCoefficient = 0.0075 * mistWeight + 0.004 * sunWeight + 0.022 * rainWeight;
+  const skyMieDirectionalG = 0.82 * mistWeight + 0.78 * sunWeight + 0.65 * rainWeight;
+  const skyCloudCoverage = 0.28 * mistWeight + 0.22 * sunWeight + 0.95 * rainWeight;
   const showSunDisc = rainWeight > 0.55 ? 0 : 1;
 
   // Soft sun halo peaks in Plein soleil, gentle warm glow in Matin brumeux, hidden in Averse
@@ -195,7 +209,8 @@ export function evaluateWeatherState(
   const sunHaloScale = 140 * mistWeight + 185 * sunWeight + 90 * rainWeight;
 
   // Dappled foliage shadow gobo peaks in Plein soleil en forêt
-  const biomeCanopyBoost = biome === 'forest' ? 1.18 : biome === 'alpine' ? 0.68 : 1.0;
+  const biomeCanopyBoost =
+    biome === 'forest' ? 1.18 : biome === 'alpine' ? 0.62 : biome === 'coastal' ? 0.55 : 0.95;
   const canopyGoboOpacity = clamp01((0.14 * mistWeight + 0.56 * sunWeight) * biomeCanopyBoost);
 
   // Trail wetness ramps smoothly during rain (reduces surface roughness for wet glossy reflections)

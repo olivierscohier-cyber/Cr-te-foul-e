@@ -1,4 +1,6 @@
 import type { RaceBiome } from './types';
+import { RaceMusicPlayer, getTrackForRace, type RaceMusicTrack } from './raceMusic';
+export { getTrackForRace, RACE_MUSIC_TRACKS, type RaceMusicTrack } from './raceMusic';
 
 export interface BreathSynthParams {
   breathsPerMin: number;
@@ -11,40 +13,48 @@ export interface RaceAmbienceFrame {
   energy: number; // 0..100
   effort: number; // 0..100
   speedKmh: number;
+  gradePct?: number; // live terrain slope % (+ climbs accelerate breathing)
   windStrength: number; // ~0.6..2.1
   rainWeight: number; // 0..1
   biome: RaceBiome;
+  progress?: number; // 0..1 race progress for dynamic music intensity
 }
 
 /**
  * Pure physiological breathing calculator:
  * Calm, steady breathing when energy is high (~20-26 bpm) that progressively speeds up
- * and intensifies into heavy trail panting (~50-64 bpm) as stamina drops or effort surges.
+ * and intensifies into heavy trail panting (~50-68 bpm) as stamina drops, effort surges,
+ * or the runner grinds up a steep wall (+12%..+25%).
  */
 export function computeBreathParams(
   energy: number,
   effort: number,
   speedKmh: number,
+  gradePct = 0,
 ): BreathSynthParams {
   const e = Math.max(0, Math.min(100, energy));
   const eff = Math.max(0, Math.min(100, effort));
   const fatigue = 1 - e / 100; // 0 (fresh) -> 1 (exhausted)
   const effortFactor = eff / 100;
   const motionFactor = Math.max(0, Math.min(1, speedKmh / 14));
+  const climbFactor = Math.max(0, Math.min(1.2, (gradePct - 6) / 14)); // kicks in above +6%, peaks on steep walls
 
-  // Calm ~20 bpm when fresh & walking -> up to ~62 bpm when exhausted & pushing
+  // Calm ~20 bpm when fresh & flat -> up to ~68 bpm when grinding a steep wall or exhausted
   const breathsPerMin = Math.max(
     18,
-    Math.min(64, 18 + motionFactor * 7 + effortFactor * 11 + Math.pow(fatigue, 1.15) * 30),
+    Math.min(
+      68,
+      18 + motionFactor * 7 + effortFactor * 11 + climbFactor * 14 + Math.pow(fatigue, 1.15) * 30,
+    ),
   );
   const cycleSeconds = 60 / breathsPerMin;
 
-  // Volume remains subtle when fresh and becomes clearly audible as stamina drops
+  // Volume remains subtle when fresh and becomes clearly audible on steep climbs or low stamina
   const intensity = Math.max(
     0.035,
-    Math.min(0.34, 0.04 + effortFactor * 0.07 + Math.pow(fatigue, 1.25) * 0.24),
+    Math.min(0.36, 0.04 + effortFactor * 0.07 + climbFactor * 0.09 + Math.pow(fatigue, 1.25) * 0.24),
   );
-  const inhaleRatio = 0.44 - fatigue * 0.04; // sharper inhale when panting
+  const inhaleRatio = Math.max(0.36, 0.44 - fatigue * 0.04 - climbFactor * 0.03); // sharper inhale when panting
   return { breathsPerMin, cycleSeconds, intensity, inhaleRatio };
 }
 
@@ -138,11 +148,54 @@ class SoundEngine {
   private breathInhaled = false;
   private breathExhaled = false;
 
+  // Per-race procedural soundtrack player
+  private musicPlayer = new RaceMusicPlayer();
+  private activeRaceId: string | null = null;
+
   setMuted(m: boolean) {
     this.muted = m;
     if (m) {
       this.stopRaceAmbience();
+      this.musicPlayer.stop();
+    } else if (this.activeRaceId && this.musicPlayer.isEnabled()) {
+      const ctx = this.ensureContext();
+      if (ctx) {
+        this.musicPlayer.start(ctx, this.activeRaceId, this.whiteNoiseBuf);
+      }
     }
+  }
+
+  startRaceMusic(raceId: string) {
+    this.activeRaceId = raceId;
+    if (this.muted || !this.musicPlayer.isEnabled()) return;
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    this.musicPlayer.start(ctx, raceId, this.whiteNoiseBuf);
+  }
+
+  stopRaceMusic(clearRaceId = true) {
+    if (clearRaceId) {
+      this.activeRaceId = null;
+    }
+    this.musicPlayer.stop();
+  }
+
+  setMusicEnabled(enabled: boolean) {
+    this.musicPlayer.setEnabled(enabled);
+    if (enabled && !this.muted && this.activeRaceId) {
+      const ctx = this.ensureContext();
+      if (ctx) {
+        this.musicPlayer.start(ctx, this.activeRaceId, this.whiteNoiseBuf);
+      }
+    }
+  }
+
+  isMusicEnabled(): boolean {
+    return this.musicPlayer.isEnabled();
+  }
+
+  getActiveTrack(): RaceMusicTrack | null {
+    return this.activeRaceId ? getTrackForRace(this.activeRaceId) : this.musicPlayer.getActiveTrack();
   }
 
   private ensureContext(): AudioContext | null {
@@ -327,6 +380,12 @@ class SoundEngine {
     if (!this.ambienceActive) {
       this.startRaceAmbience();
     }
+    if (this.activeRaceId && this.musicPlayer.isEnabled()) {
+      this.musicPlayer.start(ctx, this.activeRaceId, this.whiteNoiseBuf);
+      const effortNorm = Math.max(0, Math.min(1, frame.effort / 100));
+      const lateKick = frame.progress !== undefined && frame.progress > 0.82 ? 0.25 : 0;
+      this.musicPlayer.setIntensity(Math.min(1, 0.25 + effortNorm * 0.55 + lateKick));
+    }
 
     const now = ctx.currentTime;
     // 1. Modulate wind-in-trees filter & loudness smoothly from live weather wind strength
@@ -344,8 +403,8 @@ class SoundEngine {
       this.windTreeGain.gain.setTargetAtTime(treeMix, now, 0.2);
     }
 
-    // 2. Schedule procedural runner breathing (inhale -> exhale) whose tempo accelerates as stamina drops
-    const breath = computeBreathParams(frame.energy, frame.effort, frame.speedKmh);
+    // 2. Schedule procedural runner breathing (inhale -> exhale) whose tempo accelerates as stamina drops or climbing walls
+    const breath = computeBreathParams(frame.energy, frame.effort, frame.speedKmh, frame.gradePct ?? 0);
     this.breathPhase += dt / Math.max(0.45, breath.cycleSeconds);
 
     if (!this.breathInhaled && this.breathPhase >= 0.02) {

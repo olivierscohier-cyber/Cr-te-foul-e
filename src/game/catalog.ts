@@ -280,10 +280,10 @@ export const RACES_CATALOG: RaceDefinition[] = [
     botCount: 26,
     prizeMoneyTop1: 145,
     prizeTicketsTop1: 9,
-    biome: 'village',
-    dominantTerrains: ['route', 'montee', 'descente'],
-    description: 'Classique mythique du Stade Vélodrome au port de Cassis, célèbre pour la montée du col de la Gineste et sa descente rapide vers la mer.',
-    imageKey: 'villageRoad',
+    biome: 'coastal',
+    dominantTerrains: ['roche', 'route', 'montee', 'descente'],
+    description: 'Classique mythique du Stade Vélodrome au port de Cassis, célèbre pour la montée du col de la Gineste et sa descente calcaire vers la mer.',
+    imageKey: 'calanquesCoast',
     prestigeLabel: 'Classique',
   },
   {
@@ -303,7 +303,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'alpine',
     dominantTerrains: ['montee', 'roche', 'descente'],
     description: 'Une boucle panoramique exigeante où montées soutenues, crêtes rocheuses et descentes rapides s’enchaînent.',
-    imageKey: 'heroAlpine',
+    imageKey: 'alpineRidges',
     prestigeLabel: 'National',
   },
   {
@@ -343,7 +343,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'forest',
     dominantTerrains: ['foret', 'roche', 'montee', 'descente'],
     description: 'Le marathon de skyrunning le plus fervent d’Europe : crêtes calcaires techniques, sous-bois boueux et ambiance électrique.',
-    imageKey: 'forestTrail',
+    imageKey: 'basqueCausses',
     prestigeLabel: 'Skyrunning',
   },
   {
@@ -403,7 +403,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'forest',
     dominantTerrains: ['roche', 'foret', 'montee', 'descente'],
     description: 'Pionnier du trail français sur les grands causses et dans les gorges de la Dourbie : monotraces techniques et falaises dolomitiques.',
-    imageKey: 'forestTrail',
+    imageKey: 'basqueCausses',
     prestigeLabel: 'Pionnier',
   },
   {
@@ -443,7 +443,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'forest',
     dominantTerrains: ['foret', 'montee', 'roche', 'plaine'],
     description: 'Endurance pure à travers forêts profondes, prairies d’altitude, rivières et puys volcaniques exigeants.',
-    imageKey: 'forestTrail',
+    imageKey: 'volcanicReunion',
     prestigeLabel: 'Ultra',
   },
   {
@@ -463,7 +463,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'alpine',
     dominantTerrains: ['montee', 'roche', 'descente', 'foret'],
     description: 'De Courmayeur à Chamonix par le Grand Col Ferret et Champex-Lac : 101 km alpins internationaux devenus un graal du 100 km.',
-    imageKey: 'heroAlpine',
+    imageKey: 'alpineRidges',
     prestigeLabel: '100K Alpin',
   },
   {
@@ -483,7 +483,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'forest',
     dominantTerrains: ['descente', 'roche', 'foret', 'neige'],
     description: 'Le plus ancien 100 miles du monde : des crêtes enneigées d’Olympic Valley aux canyons californiens jusqu’à Auburn.',
-    imageKey: 'snowGlacier',
+    imageKey: 'sierraCanyon',
     prestigeLabel: '100 Miles',
   },
   {
@@ -503,7 +503,7 @@ export const RACES_CATALOG: RaceDefinition[] = [
     biome: 'alpine',
     dominantTerrains: ['roche', 'montee', 'descente', 'foret'],
     description: 'Un monument mythique d’ultra-trail. Des montées abruptes, ravines et descentes techniques spectaculaires.',
-    imageKey: 'heroAlpine',
+    imageKey: 'volcanicReunion',
     prestigeLabel: 'Légende',
   },
   {

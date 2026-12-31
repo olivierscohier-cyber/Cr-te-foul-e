@@ -8,6 +8,7 @@ export interface FootEmissionQuery {
   isWalking: boolean;
   isSprinting: boolean;
   isStumbling: boolean;
+  isBraking?: boolean;
   terrain: TerrainType;
   inMud: boolean;
   overRiver: boolean;
@@ -84,12 +85,13 @@ export const MUD_SPLASH_GRAVITY_MS2 = -13.6;
 
 /**
  * Pure deterministic calculation of footstep particle emission parameters
- * based on speed, sprint/stumble state, and dry vs wet/stream ground surface.
+ * based on speed, sprint/stumble/braking state, and dry vs wet/stream ground surface.
  */
 export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionProfile {
   const isStream = q.overRiver;
   const isWetMud = !isStream && q.inMud;
   const isWet = isStream || isWetMud;
+  const isBraking = Boolean(q.isBraking);
 
   // Speed factor normalized above walking threshold (6.5 km/h -> 0, 17.5 km/h -> 1)
   const speedNorm = Math.max(0, Math.min(1.35, (q.speedKmh - 6.5) / 10.5));
@@ -99,6 +101,9 @@ export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionPr
     let count = 0;
     if (q.isStumbling) {
       count = 12;
+    } else if (isBraking && q.speedKmh >= 5.2) {
+      // Heel braking on wet descent throws larger water/mud spray
+      count = 9;
     } else if (q.isWalking || q.speedKmh < 6.0) {
       // Nearly zero when slowly walking (occasional single tiny droplet only in stream)
       count = isStream && q.speedKmh >= 4.8 ? 1 : 0;
@@ -112,13 +117,13 @@ export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionPr
       kind: 'splash',
       count,
       gravity: isStream ? WATER_SPLASH_GRAVITY_MS2 : MUD_SPLASH_GRAVITY_MS2,
-      sizeMin: 0.14,
-      sizeMax: q.isSprinting || q.isStumbling ? 0.30 : 0.24,
+      sizeMin: isBraking ? 0.18 : 0.14,
+      sizeMax: q.isSprinting || q.isStumbling || isBraking ? 0.34 : 0.24,
       alpha: isStream ? 0.68 : 0.64,
-      upSpeedMin: q.isStumbling ? 2.4 : 1.9 + speedNorm * 0.9,
-      upSpeedMax: q.isStumbling ? 4.1 : 2.9 + speedNorm * 1.25,
-      backSpeedMin: 1.0 + speedNorm * 1.1,
-      backSpeedMax: 2.2 + speedNorm * 1.6,
+      upSpeedMin: q.isStumbling ? 2.4 : isBraking ? 2.2 : 1.9 + speedNorm * 0.9,
+      upSpeedMax: q.isStumbling ? 4.1 : isBraking ? 3.7 : 2.9 + speedNorm * 1.25,
+      backSpeedMin: 1.0 + speedNorm * 1.1 + (isBraking ? 0.8 : 0),
+      backSpeedMax: 2.2 + speedNorm * 1.6 + (isBraking ? 1.1 : 0),
       lifeMin: 0.28,
       lifeMax: 0.52,
       palette: isStream ? WATER_SPLASH_PALETTE : WET_MUD_SPLASH_PALETTE,
@@ -131,7 +136,7 @@ export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionPr
       ? SNOW_DUST_PALETTE
       : q.terrain === 'route'
         ? ROUTE_DUST_PALETTE
-        : q.terrain === 'roche' || q.terrain === 'descente'
+        : q.terrain === 'roche' || q.terrain === 'descente' || isBraking
           ? ROCK_DUST_PALETTE
           : OCHRE_DUST_PALETTE;
 
@@ -139,6 +144,9 @@ export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionPr
   if (q.isStumbling) {
     // Dense cloud of kicked ochre dirt on stumble
     count = 11;
+  } else if (isBraking && q.speedKmh >= 5.2) {
+    // Heavy kicked-up gravel & dust plume when digging heels in to brake on a steep descent
+    count = Math.min(11, Math.round(7 + speedNorm * 3.5));
   } else if (q.isWalking || q.speedKmh < 6.5) {
     // Near-zero while walking
     count = 0;
@@ -154,15 +162,15 @@ export function computeFootEmissionProfile(q: FootEmissionQuery): FootEmissionPr
     kind: 'dust',
     count,
     gravity: DUST_GRAVITY_MS2,
-    sizeMin: 0.34 + speedNorm * 0.14,
-    sizeMax: (q.isSprinting || q.isStumbling ? 0.78 : 0.58) + speedNorm * 0.18,
-    alpha: q.isSprinting || q.isStumbling ? 0.62 : 0.44 + speedNorm * 0.14,
-    upSpeedMin: 0.42 + speedNorm * 0.32,
-    upSpeedMax: (q.isStumbling ? 1.55 : 0.92) + speedNorm * 0.52,
-    backSpeedMin: 0.95 + speedNorm * 1.15,
-    backSpeedMax: 1.85 + speedNorm * 1.75,
-    lifeMin: 0.42,
-    lifeMax: q.isSprinting || q.isStumbling ? 0.88 : 0.72,
+    sizeMin: (isBraking ? 0.46 : 0.34) + speedNorm * 0.14,
+    sizeMax: (isBraking ? 0.96 : q.isSprinting || q.isStumbling ? 0.78 : 0.58) + speedNorm * 0.18,
+    alpha: isBraking ? 0.68 : q.isSprinting || q.isStumbling ? 0.62 : 0.44 + speedNorm * 0.14,
+    upSpeedMin: (isBraking ? 0.75 : 0.42) + speedNorm * 0.32,
+    upSpeedMax: (q.isStumbling ? 1.55 : isBraking ? 1.45 : 0.92) + speedNorm * 0.52,
+    backSpeedMin: (isBraking ? 1.65 : 0.95) + speedNorm * 1.15,
+    backSpeedMax: (isBraking ? 2.85 : 1.85) + speedNorm * 1.75,
+    lifeMin: isBraking ? 0.48 : 0.42,
+    lifeMax: isBraking || q.isSprinting || q.isStumbling ? 0.92 : 0.72,
     palette,
   };
 }

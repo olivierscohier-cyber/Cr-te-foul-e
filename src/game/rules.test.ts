@@ -1105,27 +1105,36 @@ test('procedural Web Audio engine scales breathing tempo as stamina drops and tu
   assert.ok(gravelStep.gravelGain > walkStep.gravelGain, 'Faster cadence/speed produces stronger footstep crunch than walking');
 });
 
-test('buildCourseElevationProfile samples every 5m with varied sections and exact D+/D- calibration for all catalog races', async () => {
+test('buildCourseElevationProfile samples every 5m with varied sections, exact D+/D- calibration, and >=400m post-finish extension for all catalog races', async () => {
   const {
     ELEVATION_STEP_M,
+    POST_FINISH_EXTENSION_M,
     buildCourseElevationProfile,
     sampleElevationAtDistance,
   } = await import('./elevationProfile');
 
+  assert.ok(POST_FINISH_EXTENSION_M >= 400, `Post-finish extension (${POST_FINISH_EXTENSION_M}m) must be at least 400m`);
+
   for (const race of RACES_CATALOG) {
     const profile = buildCourseElevationProfile(race);
     assert.equal(profile.stepM, ELEVATION_STEP_M, 'Elevation profile must sample every 5 meters');
-    const expectedPoints = Math.round((race.distanceKm * 1000) / ELEVATION_STEP_M) + 1;
+    const expectedFinishIdx = Math.round((race.distanceKm * 1000) / ELEVATION_STEP_M);
+    const expectedExtraPts = Math.ceil(POST_FINISH_EXTENSION_M / ELEVATION_STEP_M);
+    assert.equal(profile.finishPointIndex, expectedFinishIdx, `${race.id} finishPointIndex must match race distance`);
     assert.equal(
       profile.elevationPoints.length,
-      expectedPoints,
-      `${race.id} must have 5m spaced elevationPoints (${expectedPoints})`,
+      expectedFinishIdx + 1 + expectedExtraPts,
+      `${race.id} must include race 5m points plus >=400m post-finish extension`,
+    );
+    assert.ok(
+      profile.postFinishExtensionM >= 400 && profile.extendedDistanceM >= profile.totalDistanceM + 400,
+      `${race.id} must extend elevation profile by >=400m beyond finish`,
     );
 
-    // Recompute exact D+ and D- directly from elevationPoints array
+    // Recompute exact D+ and D- directly from race portion [0..finishPointIndex]
     let sumPos = 0;
     let sumNeg = 0;
-    for (let i = 1; i < profile.elevationPoints.length; i++) {
+    for (let i = 1; i <= profile.finishPointIndex; i++) {
       const d = profile.elevationPoints[i] - profile.elevationPoints[i - 1];
       if (d > 0) sumPos += d;
       else if (d < 0) sumNeg += -d;
@@ -1138,6 +1147,22 @@ test('buildCourseElevationProfile samples every 5m with varied sections and exac
     assert.ok(
       Math.abs(sumNeg - race.elevationLossM) < 0.5,
       `${race.id} calibrated D- (${sumNeg.toFixed(2)}m) must match target ${race.elevationLossM}m`,
+    );
+
+    // Post-finish extension must stay smooth/gentle (no cliff drop-off!)
+    const finishAlt = profile.elevationPoints[profile.finishPointIndex];
+    const farPastFinish = sampleElevationAtDistance(profile, profile.totalDistanceM + 350);
+    assert.ok(
+      Math.abs(farPastFinish.gradePct) <= 4.5,
+      `${race.id} post-finish horizon grade (${farPastFinish.gradePct.toFixed(1)}%) must remain gentle`,
+    );
+    assert.ok(
+      Math.abs(farPastFinish.altitudeM - finishAlt) < 35,
+      `${race.id} post-finish terrain 350m beyond arch must not cliff-drop`,
+    );
+    assert.ok(
+      Math.abs(farPastFinish.cumulativeGainM - race.elevationGainM) < 0.5,
+      `${race.id} cumulative D+ must freeze at race target past finish line`,
     );
 
     // Verify all 4 terrain relief section types exist on trail races with D+ & D-
@@ -1499,5 +1524,771 @@ test('RACES_CATALOG includes iconic real-world races with unique IDs and smooth 
   }
 });
 
+test('every catalog race has a unique procedural soundtrack with distinct title, timbre, melody, and exact pitch math', async () => {
+  const {
+    RACE_MUSIC_TRACKS,
+    RaceMusicPlayer,
+    getTrackForRace,
+    scaleDegreeToFreqHz,
+  } = await import('./raceMusic');
 
+  const titles = new Set<string>();
+  const timbres = new Set<string>();
+  const melodyFingerprints = new Set<string>();
 
+  for (const race of RACES_CATALOG) {
+    const direct = RACE_MUSIC_TRACKS[race.id];
+    assert.ok(direct, `Race "${race.id}" must have a dedicated entry in RACE_MUSIC_TRACKS`);
+    assert.equal(getTrackForRace(race.id).raceId, race.id);
+    assert.equal(direct.melody.length, 32, `${race.id} melody must span 32 eighth-note steps`);
+    assert.equal(direct.bass.length, 16, `${race.id} bassline must span 16 steps`);
+    assert.ok(direct.chords.length >= 4, `${race.id} must define a 4-bar chord progression`);
+    assert.ok(direct.bpm >= 95 && direct.bpm <= 165, `${race.id} BPM (${direct.bpm}) must be in a playable trail tempo range`);
+
+    assert.ok(!titles.has(direct.title), `Duplicate track title "${direct.title}" on ${race.id}`);
+    titles.add(direct.title);
+
+    assert.ok(!timbres.has(direct.leadTimbre), `Duplicate lead timbre "${direct.leadTimbre}" on ${race.id}`);
+    timbres.add(direct.leadTimbre);
+
+    const fingerprint = `${direct.rootMidi}|${direct.bpm}|${direct.melody.join(',')}`;
+    assert.ok(!melodyFingerprints.has(fingerprint), `Duplicate musical fingerprint on ${race.id}`);
+    melodyFingerprints.add(fingerprint);
+  }
+
+  assert.equal(titles.size, RACES_CATALOG.length);
+  assert.equal(timbres.size, RACES_CATALOG.length);
+
+  // Verify exact 12-TET pitch math including positive & negative octave wrapping
+  const major = [0, 2, 4, 5, 7, 9, 11];
+  const a4 = scaleDegreeToFreqHz(69, major, 0);
+  const a5 = scaleDegreeToFreqHz(69, major, 7);
+  const a3 = scaleDegreeToFreqHz(69, major, -7);
+  assert.ok(Math.abs(a4 - 440) < 1e-6, `Expected A4 = 440 Hz, got ${a4}`);
+  assert.ok(Math.abs(a5 - 880) < 1e-6, `Expected A5 = 880 Hz, got ${a5}`);
+  assert.ok(Math.abs(a3 - 220) < 1e-6, `Expected A3 = 220 Hz, got ${a3}`);
+
+  // RaceMusicPlayer safely toggles enabled state & stops in headless Node without AudioContext
+  const player = new RaceMusicPlayer();
+  assert.equal(player.isEnabled(), true);
+  player.setEnabled(false);
+  assert.equal(player.isEnabled(), false);
+  player.setEnabled(true);
+  assert.equal(player.isEnabled(), true);
+  player.stop();
+});
+
+test('steep trail elevation profile generates walls (+15..+25%) and technical descents (-12..-22%) while strictly matching D+/D-', async () => {
+  const {
+    VISUAL_SLOPE_SCALE,
+    buildCourseElevationProfile,
+    sampleElevationAtDistance,
+  } = await import('./elevationProfile');
+
+  assert.equal(VISUAL_SLOPE_SCALE, 1.35, 'Visual slope exaggeration must be 1.35');
+
+  const mountainRaces = RACES_CATALOG.filter((r) => r.elevationGainM >= 400);
+  assert.ok(mountainRaces.length >= 8);
+
+  for (const race of mountainRaces) {
+    const prof = buildCourseElevationProfile(race);
+    assert.ok(
+      Math.abs(prof.actualGainM - race.elevationGainM) < 0.5,
+      `${race.id} actual D+ (${prof.actualGainM.toFixed(2)}) must match target ${race.elevationGainM}`,
+    );
+    assert.ok(
+      Math.abs(prof.actualLossM - race.elevationLossM) < 0.5,
+      `${race.id} actual D- (${prof.actualLossM.toFixed(2)}) must match target ${race.elevationLossM}`,
+    );
+
+    const walls = prof.sections.filter((s) => s.kind === 'steep_wall');
+    const techDescents = prof.sections.filter((s) => s.kind === 'steep_descent');
+    assert.ok(walls.length >= 1, `${race.id} should include at least one steep_wall section`);
+    assert.ok(techDescents.length >= 1, `${race.id} should include at least one steep_descent section`);
+
+    for (const w of walls) {
+      const lenM = w.endM - w.startM;
+      assert.ok(lenM >= 45 && lenM <= 165, `${race.id} steep wall length (${lenM}m) should be 50–150m`);
+    }
+
+    let maxGrade = -Infinity;
+    let minGrade = Infinity;
+    for (let d = 0; d <= prof.totalDistanceM; d += 10) {
+      const s = sampleElevationAtDistance(prof, d);
+      if (s.gradePct > maxGrade) maxGrade = s.gradePct;
+      if (s.gradePct < minGrade) minGrade = s.gradePct;
+    }
+    assert.ok(maxGrade >= 14.5, `${race.id} should peak at a steep wall (>=14.5%), got ${maxGrade.toFixed(1)}%`);
+    assert.ok(minGrade <= -11.5, `${race.id} should feature a technical descent (<=-11.5%), got ${minGrade.toFixed(1)}%`);
+
+    const extremeMarkers = prof.gradeMarkers.filter((m) => m.severity === 'extreme');
+    assert.ok(extremeMarkers.length >= 1, `${race.id} should surface at least one extreme grade marker`);
+  }
+});
+
+test('steep uphill physics penalizes speed/endurance and automatically switches runners to power-hiking walk with forward torso lean', async () => {
+  const {
+    UPHILL_POWER_HIKE_GRADE_PCT,
+    UPHILL_POWER_HIKE_SPEED_KMH,
+    shouldPowerHike,
+  } = await import('./rules');
+  const { GLBRunnerManager } = await import('./glbRunnerManager');
+  const THREE_MOD = await import('three');
+
+  assert.equal(UPHILL_POWER_HIKE_GRADE_PCT, 14);
+  assert.equal(UPHILL_POWER_HIKE_SPEED_KMH, 7.5);
+
+  // Power-hike trigger rules
+  assert.equal(shouldPowerHike(16, 9.0, false), true, 'Above +14% grade must trigger power-hike');
+  assert.equal(shouldPowerHike(14.1, 8.5, false), true, 'Just above +14% grade must trigger power-hike');
+  assert.equal(shouldPowerHike(8, 7.0, false), true, 'Climbing below 7.5 km/h must trigger power-hike');
+  assert.equal(shouldPowerHike(8, 9.5, false), false, 'Moderate climb above 7.5 km/h stays in jog');
+  assert.equal(shouldPowerHike(0, 7.0, false), false, 'Flat ground at 7.0 km/h stays in jog');
+  assert.equal(shouldPowerHike(0, 6.5, true), true, 'Explicit walking effort triggers walk');
+
+  const save = createInitialSaveState();
+  const defaults = createDefaultStats();
+  const character = {
+    name: 'Test Runner',
+    sex: 'homme' as const,
+    appearance: { skinTone: '#e8c4a0', hairStyle: 'court' as const, hairColor: '#2c1e16', jerseyColor: '#e63946', shortsColor: '#1d3557' },
+    mental: defaults.mental,
+    physical: defaults.physical,
+    terrains: defaults.terrains,
+  };
+  const baseQuery = {
+    character,
+    inventory: save.inventory,
+    effort: 65,
+    energy: 80,
+    terrain: 'roche' as const,
+    slope: 0.4,
+    raceDistanceKm: 25,
+    boostTimer: 0,
+    boostStrength: 0,
+    hydrationTimer: 0,
+  };
+
+  const mildClimb = computeRunnerDynamics({ ...baseQuery, slope: 0.4, gradePct: 6 });
+  const steepWall = computeRunnerDynamics({ ...baseQuery, slope: 1.33, gradePct: 20 });
+
+  assert.ok(
+    steepWall.speedKmh < mildClimb.speedKmh * 0.78,
+    `Steep +20% wall speed (${steepWall.speedKmh.toFixed(2)}) must drop heavily vs +6% (${mildClimb.speedKmh.toFixed(2)})`,
+  );
+  assert.ok(
+    steepWall.energyDeltaPerSec < mildClimb.energyDeltaPerSec,
+    `Steep +20% wall must drain energy faster (${steepWall.energyDeltaPerSec.toFixed(3)}) than +6% (${mildClimb.energyDeltaPerSec.toFixed(3)})`,
+  );
+  assert.equal(steepWall.isPowerHiking, true, 'Runner on +20% wall must be flagged isPowerHiking');
+  assert.equal(steepWall.isWalking, true, 'Runner power-hiking on +20% wall switches to walking state');
+
+  // Verify GLBRunnerManager switches to Walking.glb & pitches torso sharply forward on steep walls
+  const makeMesh = (name: string) => {
+    const g = new THREE_MOD.Group();
+    const m = new THREE_MOD.Mesh(new THREE_MOD.BoxGeometry(0.4, 1.8, 0.3), new THREE_MOD.MeshStandardMaterial());
+    m.name = name;
+    m.position.y = 0.9;
+    g.add(m);
+    return g;
+  };
+  const track = new THREE_MOD.QuaternionKeyframeTrack('Hiker_Body.quaternion', [0, 0.8], [0, 0, 0, 1, 0, 0.1, 0, 0.99]);
+  const mgr = new GLBRunnerManager();
+  mgr.registerLoadedScenes([
+    { fileName: 'Jog Forward_male.glb', scene: makeMesh('Hiker_Body'), animations: [new THREE_MOD.AnimationClip('jog', 0.7, [track])] },
+    { fileName: 'Walking_male.glb', scene: makeMesh('Hiker_Walk'), animations: [new THREE_MOD.AnimationClip('walk', 1.0, [track])] },
+  ]);
+  const rig = mgr.createRunnerRig(
+    {
+      skinColor: '#e8c4a0',
+      hairColor: '#2c1e16',
+      jerseyColor: '#e63946',
+      shortsColor: '#1d3557',
+      shoeAccent: '#f97316',
+      bibText: '42',
+      longHair: false,
+      gender: 'male',
+      hasPack: false,
+      isPlayer: true,
+    },
+    false,
+  );
+  // Even at 7.0 km/h (above normal 6.5 walk threshold), passing walking=true on a +20% wall switches to Walking.glb
+  rig.updateAnimation?.(0.4, 7.0, true, 1.33, false, false);
+  assert.equal(rig.getAnimState?.(), 'walk', 'GLB rig must switch to walk state (Walking.glb) when power-hiking a wall');
+  const holder = rig.root.children[0];
+  assert.ok(
+    holder && holder.rotation.x < -0.25,
+    `GLB rig must lean markedly forward when power-hiking (got ${holder?.rotation.x.toFixed(3)})`,
+  );
+  rig.dispose();
+});
+
+test('technical downhill risk escalates with grade and speed, drops near zero when braking, causes 55% stumble slowdown, and boosts gravel braking dust', async () => {
+  const { applySurfaceAndStumbleModifiers, computeDownhillRisk } = await import('./rules');
+  const { computeFootEmissionProfile } = await import('./trailParticles');
+
+  // Gentle descent has zero risk even fast
+  const gentle = computeDownhillRisk({ gradePct: -7, speedKmh: 16, effort: 60, terrain: 'roche', rainIntensity: 0 });
+  assert.equal(gentle.riskIndex, 0);
+  assert.equal(gentle.stumbleRatePerSec, 0);
+
+  // Steep technical descent (-18%): braking cautiously -> near-zero risk
+  const cautious = computeDownhillRisk({ gradePct: -18, speedKmh: 7.5, effort: 18, terrain: 'roche', rainIntensity: 0 });
+  assert.equal(cautious.isBraking, true);
+  assert.ok(cautious.riskIndex < 0.05, `Braking cautiously on -18% should yield near-zero risk (got ${cautious.riskIndex})`);
+
+  // Steep technical descent (-18%): bombing at high speed -> high risk & stumble probability
+  const bombing = computeDownhillRisk({ gradePct: -18, speedKmh: 18.5, effort: 85, terrain: 'roche', rainIntensity: 0 });
+  assert.equal(bombing.isBraking, false);
+  assert.ok(bombing.riskIndex >= 0.7, `Bombing -18% at 18.5 km/h should push risk >= 0.7 (got ${bombing.riskIndex.toFixed(2)})`);
+  assert.ok(bombing.stumbleRatePerSec > 0.2, `Bombing -18% should yield meaningful stumble rate (got ${bombing.stumbleRatePerSec.toFixed(3)})`);
+
+  // Wet ground makes overspeeding risk even higher
+  const bombingWet = computeDownhillRisk({ gradePct: -18, speedKmh: 14.5, effort: 75, terrain: 'roche', rainIntensity: 1 });
+  const bombingDry = computeDownhillRisk({ gradePct: -18, speedKmh: 14.5, effort: 75, terrain: 'roche', rainIntensity: 0 });
+  assert.ok(
+    bombingWet.stumbleRatePerSec > bombingDry.stumbleRatePerSec,
+    `Rain should increase downhill stumble rate (${bombingWet.stumbleRatePerSec.toFixed(3)} vs ${bombingDry.stumbleRatePerSec.toFixed(3)})`,
+  );
+
+  // Stumble drops effective speed by exact 55% (0.45x multiplier)
+  const baseSpeed = 14;
+  const stumbledSpeed = applySurfaceAndStumbleModifiers(baseSpeed, false, true);
+  assert.ok(
+    Math.abs(stumbledSpeed - baseSpeed * 0.45) < 1e-6,
+    `Expected stumble to reduce speed by 55% (${(baseSpeed * 0.45).toFixed(2)}), got ${stumbledSpeed.toFixed(2)}`,
+  );
+
+  // Downhill braking vs normal cruise on same speed: braking kicks up heavier gravel/dust
+  const normalDust = computeFootEmissionProfile({
+    speedKmh: 8.5,
+    isWalking: false,
+    isSprinting: false,
+    isStumbling: false,
+    isBraking: false,
+    terrain: 'roche',
+    inMud: false,
+    overRiver: false,
+  });
+  const brakingDust = computeFootEmissionProfile({
+    speedKmh: 8.5,
+    isWalking: false,
+    isSprinting: false,
+    isStumbling: false,
+    isBraking: true,
+    terrain: 'roche',
+    inMud: false,
+    overRiver: false,
+  });
+  assert.ok(brakingDust.count > normalDust.count, `Braking should emit more dust (${brakingDust.count} vs ${normalDust.count})`);
+  assert.ok(brakingDust.sizeMax > normalDust.sizeMax, `Braking dust particles should be larger (${brakingDust.sizeMax} vs ${normalDust.sizeMax})`);
+});
+
+test('steep climbs tighten camera and accelerate breathing while fast steep descents boost FOV and stride camera shake', async () => {
+  const { computeDownhillCameraJuice, computeSlopeCameraAdjustment } = await import('./elevationProfile');
+  const { computeBreathParams } = await import('./audio');
+
+  const wallCam = computeSlopeCameraAdjustment(20);
+  const flatCam = computeSlopeCameraAdjustment(0);
+  assert.ok(wallCam.distOffset < -0.5, `Steep climb camera should pull closer (distOffset=${wallCam.distOffset})`);
+  assert.ok(wallCam.heightOffset < flatCam.heightOffset - 0.5);
+  assert.ok(wallCam.lookYOffset > flatCam.lookYOffset + 1.0);
+
+  const flatJuice = computeDownhillCameraJuice(0, 14);
+  assert.equal(flatJuice.fovDelta, 0);
+  assert.equal(flatJuice.strideShakeAmp, 0);
+
+  const slowDescentJuice = computeDownhillCameraJuice(-16, 7);
+  assert.equal(slowDescentJuice.fovDelta, 0);
+
+  const fastDescentJuice = computeDownhillCameraJuice(-18, 18);
+  assert.ok(fastDescentJuice.fovDelta >= 4, `Fast steep descent should widen FOV (got +${fastDescentJuice.fovDelta.toFixed(2)} deg)`);
+  assert.ok(fastDescentJuice.strideShakeAmp > 0.04, `Fast steep descent should add stride shake (got ${fastDescentJuice.strideShakeAmp.toFixed(3)})`);
+
+  // Breathing accelerates on steep climbs compared to flat at identical energy & effort
+  const flatBreath = computeBreathParams(70, 65, 11, 0);
+  const wallBreath = computeBreathParams(70, 65, 6.2, 20);
+  assert.ok(
+    wallBreath.breathsPerMin > flatBreath.breathsPerMin + 6,
+    `Steep +20% climb breathing (${wallBreath.breathsPerMin.toFixed(1)} bpm) must accelerate vs flat (${flatBreath.breathsPerMin.toFixed(1)} bpm)`,
+  );
+  assert.ok(wallBreath.intensity > flatBreath.intensity, 'Steep climb breathing should be more audible');
+});
+
+test('chase camera framing keeps the runner centered in the lower-central third across flat, +22% walls, and -20% descents', async () => {
+  const THREE_MOD = await import('three');
+  const { computeChaseCameraFraming, VISUAL_SLOPE_SCALE } = await import('./elevationProfile');
+
+  const scenarios = [
+    { name: 'flat 0%', gradePct: 0 },
+    { name: 'steep wall +22%', gradePct: 22 },
+    { name: 'steep descent -20%', gradePct: -20 },
+  ];
+
+  for (const s of scenarios) {
+    const cam = new THREE_MOD.PerspectiveCamera(58, 844 / 390, 0.1, 400);
+    const slopeTan = (s.gradePct / 100) * VISUAL_SLOPE_SCALE;
+    const aheadTrailY = slopeTan * 11.2;
+    const frame = computeChaseCameraFraming({
+      gradePct: s.gradePct,
+      isPanorama: false,
+      playerY: 0,
+      aheadTrailY,
+      slopeTangentY: slopeTan / Math.sqrt(1 + slopeTan * slopeTan),
+    });
+
+    const camY = frame.camHeight - (slopeTan / Math.sqrt(1 + slopeTan * slopeTan)) * 0.55;
+    cam.position.set(0, camY, frame.backDist);
+    cam.lookAt(0, frame.lookY, -frame.aheadDist);
+    cam.updateMatrixWorld(true);
+
+    const feetNdc = new THREE_MOD.Vector3(0, 0, 0).project(cam);
+    const waistNdc = new THREE_MOD.Vector3(0, 0.95, 0).project(cam);
+    const headNdc = new THREE_MOD.Vector3(0, 1.75, 0).project(cam);
+
+    assert.ok(
+      waistNdc.y >= -0.56 && waistNdc.y <= -0.18,
+      `${s.name}: runner waist must sit in lower-central third (NDC y in [-0.56, -0.18]), got ${waistNdc.y.toFixed(3)}`,
+    );
+    assert.ok(
+      feetNdc.y > -0.94,
+      `${s.name}: runner feet must stay cleanly above bottom edge (NDC y > -0.94), got ${feetNdc.y.toFixed(3)}`,
+    );
+    assert.ok(
+      headNdc.y < 0.42,
+      `${s.name}: runner head must stay well below compact top HUD (NDC y < 0.42), got ${headNdc.y.toFixed(3)}`,
+    );
+  }
+});
+
+test('relative left-thumb trackpad steering, horizontal pill cursor, and vertical right-thumb pace gauge map finger gestures accurately', async () => {
+  const {
+    computeRelativeTrackpadDelta,
+    computeSteerPillPercent,
+    computeVerticalPaceEffort,
+  } = await import('./controls');
+
+  // Relative trackpad steering
+  assert.equal(computeRelativeTrackpadDelta(0, 420), 0);
+  const rightStep = computeRelativeTrackpadDelta(45, 420);
+  const leftStep = computeRelativeTrackpadDelta(-45, 420);
+  assert.ok(rightStep > 0.3 && rightStep < 0.7, `Expected smooth proportional right delta, got ${rightStep.toFixed(3)}`);
+  assert.ok(Math.abs(rightStep + leftStep) < 1e-6, 'Left and right relative trackpad glides must be symmetric');
+  assert.equal(computeRelativeTrackpadDelta(500, 420), 0.9, 'Extreme swipe clamps cleanly to +0.9');
+  assert.equal(computeRelativeTrackpadDelta(-500, 420), -0.9, 'Extreme left swipe clamps cleanly to -0.9');
+
+  // Horizontal steering pill cursor mapping [-0.86, +0.86] -> [0%, 100%]
+  assert.equal(computeSteerPillPercent(0), 50);
+  assert.equal(computeSteerPillPercent(-0.86), 0);
+  assert.equal(computeSteerPillPercent(0.86), 100);
+  assert.equal(computeSteerPillPercent(0.43), 75);
+  assert.equal(computeSteerPillPercent(-1.4), 0, 'Left overflow clamps cleanly to 0%');
+  assert.equal(computeSteerPillPercent(1.4), 100, 'Right overflow clamps cleanly to 100%');
+  assert.equal(computeSteerPillPercent(Number.NaN), 50, 'NaN safely centers at 50%');
+
+  // Vertical pace gauge: top = 100% sprint, middle = 50% endurance, bottom = 0% brake/slow walk
+  const top = 100;
+  const height = 200;
+  assert.equal(computeVerticalPaceEffort(top, top, height), 100);
+  assert.equal(computeVerticalPaceEffort(top + height / 2, top, height), 50);
+  assert.equal(computeVerticalPaceEffort(top + height, top, height), 0);
+  assert.equal(computeVerticalPaceEffort(top - 40, top, height), 100, 'Dragging above track top clamps to 100%');
+  assert.equal(computeVerticalPaceEffort(top + height + 60, top, height), 0, 'Dragging below track bottom clamps to 0%');
+  assert.equal(computeVerticalPaceEffort(top + height * 0.25, top, height), 75);
+});
+
+test('unified world-space obstacle collision uses identical ~0.5m radius, 1.5s slowdown, and 2.5s immunity for player and AI', async () => {
+  const {
+    OBSTACLE_IMMUNITY_SECONDS,
+    OBSTACLE_STUMBLE_SLOW_SECONDS,
+    RUNNER_OBSTACLE_RADIUS_M,
+    applySurfaceAndStumbleModifiers,
+    checkRunnerObstacleCollision,
+    findCollidingObstacle,
+  } = await import('./rules');
+
+  assert.equal(RUNNER_OBSTACLE_RADIUS_M, 0.5);
+  assert.equal(OBSTACLE_STUMBLE_SLOW_SECONDS, 1.5);
+  assert.equal(OBSTACLE_IMMUNITY_SECONDS, 2.5);
+
+  const obstacles = [
+    { x: -1.8, z: -42.0, radius: 0.48, kind: 'rock' as const },
+    { x: 0.0, z: -85.0, radius: 0.58, kind: 'log' as const },
+    { x: 1.9, z: -120.0, radius: 0.52, kind: 'root' as const },
+  ];
+
+  // Center hit (distance 0.2m < 0.5 + 0.48 = 0.98m)
+  assert.equal(checkRunnerObstacleCollision(-1.6, -42.0, obstacles[0]), true);
+  assert.equal(findCollidingObstacle(-1.6, -42.0, obstacles)?.kind, 'rock');
+
+  // Grazing edge inside combined radius (0.90m < 0.98m)
+  assert.equal(checkRunnerObstacleCollision(-1.8 + 0.9, -42.0, obstacles[0]), true);
+
+  // Clean dodge outside combined radius (1.15m > 0.98m)
+  assert.equal(checkRunnerObstacleCollision(-1.8 + 1.15, -42.0, obstacles[0]), false);
+  assert.equal(findCollidingObstacle(-1.8 + 1.15, -42.0, obstacles), null);
+
+  // Root obstacle collision works identically
+  assert.equal(findCollidingObstacle(1.9, -119.3, obstacles)?.kind, 'root');
+
+  // 55% slowdown on stumble
+  assert.ok(Math.abs(applySurfaceAndStumbleModifiers(12.0, false, true) - 5.4) < 1e-6);
+});
+
+test('fallback procedural mannequin and GLB rig both support immediate stumble and rank===1 locked Victory animation', async () => {
+  const THREE_MOD = await import('three');
+  const { createRunner3D } = await import('./threeRunner');
+  const { GLBRunnerManager } = await import('./glbRunnerManager');
+
+  // 1. Procedural fallback mannequin (no .glb loaded)
+  const mannequin = createRunner3D(
+    {
+      jerseyColor: '#d9532f',
+      shortsColor: '#141a1e',
+      skinColor: '#e4b393',
+      hairColor: '#231b17',
+      shoeAccent: '#d9532f',
+      bibText: '1',
+      isPlayer: true,
+      longHair: false,
+      hasPack: false,
+      gender: 'male',
+    },
+    false,
+  );
+
+  mannequin.update?.(0.05, 11.5);
+  assert.equal(mannequin.getAnimState?.(), 'jog');
+
+  // Trigger stumble immediately on fallback mannequin
+  mannequin.triggerStumble?.();
+  assert.equal(mannequin.getAnimState?.(), 'stumble', 'Mannequin must immediately enter stumble state');
+  mannequin.update?.(0.4, 5.2);
+  assert.equal(mannequin.getAnimState?.(), 'stumble', 'Mannequin stays in stumble during 1.5s recovery window');
+  mannequin.update?.(1.3, 11.0);
+  assert.equal(mannequin.getAnimState?.(), 'jog', 'Mannequin returns to jog after 1.5s stumble ends');
+
+  // Finishing 2nd must NOT unlock Victory
+  assert.equal(mannequin.triggerVictory?.(5, 5, 2), false, 'Rank 2 must not trigger Victory');
+  assert.equal(mannequin.getHasWon?.(), false);
+
+  // Finishing 1st unlocks hasWon = true and locks strictly in Victory even when speed drops to 0 or rises to 12
+  assert.equal(mannequin.triggerVictory?.(5, 5, 1), true, 'Rank 1 must trigger Victory');
+  assert.equal(mannequin.getHasWon?.(), true);
+  assert.equal(mannequin.getAnimState?.(), 'victory');
+  mannequin.update?.(0.5, 0);
+  assert.equal(mannequin.getAnimState?.(), 'victory', 'Mannequin must NEVER revert to walk when hasWon === true');
+  mannequin.update?.(0.5, 12.0);
+  assert.equal(mannequin.getAnimState?.(), 'victory', 'Mannequin must NEVER revert to jog when hasWon === true');
+  mannequin.dispose();
+
+  // 2. GLB rig with Jog / Walk / Stumble / Victory clips
+  const makeMesh = (name: string) => {
+    const g = new THREE_MOD.Group();
+    const m = new THREE_MOD.Mesh(new THREE_MOD.BoxGeometry(0.4, 1.8, 0.3), new THREE_MOD.MeshStandardMaterial());
+    m.name = name;
+    m.position.y = 0.9;
+    g.add(m);
+    return g;
+  };
+  const track = new THREE_MOD.QuaternionKeyframeTrack('Hero_Mesh.quaternion', [0, 0.9], [0, 0, 0, 1, 0, 0.12, 0, 0.99]);
+  const mgr = new GLBRunnerManager();
+  mgr.registerLoadedScenes([
+    { fileName: 'Jog Forward_female.glb', scene: makeMesh('Hero_Mesh'), animations: [new THREE_MOD.AnimationClip('jog', 0.7, [track])] },
+    { fileName: 'Walking_female.glb', scene: makeMesh('Hero_Walk'), animations: [new THREE_MOD.AnimationClip('walk', 0.9, [track])] },
+    { fileName: 'Jogging Stumble_female.glb', scene: makeMesh('Hero_Stumble'), animations: [new THREE_MOD.AnimationClip('stumble', 1.2, [track])] },
+    { fileName: 'Victory_female.glb', scene: makeMesh('Hero_Victory'), animations: [new THREE_MOD.AnimationClip('victory', 1.4, [track])] },
+  ]);
+
+  const glbRig = mgr.createRunnerRig(
+    {
+      jerseyColor: '#d9532f',
+      shortsColor: '#141a1e',
+      skinColor: '#e4b393',
+      hairColor: '#3a2417',
+      shoeAccent: '#d9532f',
+      bibText: '1',
+      isPlayer: true,
+      longHair: true,
+      hasPack: false,
+      gender: 'female',
+    },
+    false,
+  );
+
+  glbRig.update?.(0.1, 11.5);
+  assert.equal(glbRig.getAnimState?.(), 'jog');
+
+  glbRig.triggerStumble?.();
+  assert.equal(glbRig.getAnimState?.(), 'stumble');
+  glbRig.update?.(1.6, 11.5);
+  assert.equal(glbRig.getAnimState?.(), 'jog');
+
+  assert.equal(glbRig.triggerVictory?.(5, 5, 3), false, 'Rank 3 must not unlock GLB Victory');
+  assert.equal(glbRig.getHasWon?.(), false);
+
+  assert.equal(glbRig.triggerVictory?.(5, 5, 1), true, 'Rank 1 must unlock GLB Victory');
+  assert.equal(glbRig.getHasWon?.(), true);
+  assert.equal(glbRig.getAnimState?.(), 'victory');
+  glbRig.update?.(0.4, 0);
+  assert.equal(glbRig.getAnimState?.(), 'victory', 'GLB rig must stay locked in Victory at 0 km/h');
+  glbRig.update?.(0.4, 13.0);
+  assert.equal(glbRig.getAnimState?.(), 'victory', 'GLB rig must stay locked in Victory even if speed > 0');
+  glbRig.dispose();
+});
+
+test('post-finish deceleration slows runner smoothly over 15-20m to a full stop along seamless +420m extended terrain', async () => {
+  const { POST_FINISH_COAST_DISTANCE_M, stepPostFinishDeceleration } = await import('./rules');
+  const {
+    POST_FINISH_EXTENSION_M,
+    buildCourseElevationProfile,
+    evaluateTerrainHeightAtXZ,
+    sampleElevationAtDistance,
+  } = await import('./elevationProfile');
+
+  assert.ok(
+    POST_FINISH_COAST_DISTANCE_M >= 15 && POST_FINISH_COAST_DISTANCE_M <= 20,
+    `Target post-finish deceleration distance (${POST_FINISH_COAST_DISTANCE_M}m) must be between 15m and 20m`,
+  );
+
+  let coastedM = 0;
+  let speedKmh = 14.0;
+  let stopped = false;
+  let elapsed = 0;
+  while (!stopped && elapsed < 15) {
+    const step = stepPostFinishDeceleration({
+      initialSpeedKmh: 14.0,
+      coastedM,
+      targetCoastM: POST_FINISH_COAST_DISTANCE_M,
+      dt: 0.05,
+    });
+    assert.ok(step.speedKmh <= speedKmh + 1e-6, 'Post-finish speed must decrease monotonically');
+    coastedM = step.coastedM;
+    speedKmh = step.speedKmh;
+    stopped = step.stopped;
+    elapsed += 0.05;
+  }
+
+  assert.equal(stopped, true, 'Runner must come to a full stop after post-finish deceleration');
+  assert.equal(speedKmh, 0);
+  assert.ok(
+    coastedM >= 15 && coastedM <= 20,
+    `Final coast distance (${coastedM.toFixed(2)}m) must sit cleanly inside 15–20m`,
+  );
+
+  // Verify terrain height continuity 200m and 400m beyond the finish arch
+  const race = RACES_CATALOG[0];
+  const profile = buildCourseElevationProfile(race);
+  const segments = buildRaceCourse(race, profile);
+  const finishSampleIdx = segments.length - 1;
+  const segLen = 5.4;
+  const extraSegs = Math.ceil(POST_FINISH_EXTENSION_M / segLen);
+  const altScale = ((finishSampleIdx * segLen) / profile.totalDistanceM) * 1.35;
+
+  const pathSamples = [];
+  for (let i = 0; i <= finishSampleIdx + extraSegs; i++) {
+    const distM =
+      i <= finishSampleIdx
+        ? (i / finishSampleIdx) * profile.totalDistanceM
+        : profile.totalDistanceM + ((i - finishSampleIdx) / extraSegs) * profile.postFinishExtensionM;
+    const elev = sampleElevationAtDistance(profile, distM);
+    pathSamples.push({
+      x: 0,
+      y: (elev.altitudeM - profile.baseAltitudeM) * altScale,
+      z: -i * segLen,
+      tx: 0,
+      tz: -1,
+      rx: 1,
+      rz: 0,
+    });
+  }
+
+  const zAtFinish = -finishSampleIdx * segLen;
+  const zPast200 = zAtFinish - 200;
+  const zPast400 = zAtFinish - 400;
+  const yFinish = evaluateTerrainHeightAtXZ(0, zAtFinish, pathSamples, profile, altScale, 3.75, race.biome, segments, finishSampleIdx);
+  const yPast200 = evaluateTerrainHeightAtXZ(0, zPast200, pathSamples, profile, altScale, 3.75, race.biome, segments, finishSampleIdx);
+  const yPast400 = evaluateTerrainHeightAtXZ(0, zPast400, pathSamples, profile, altScale, 3.75, race.biome, segments, finishSampleIdx);
+
+  assert.ok(Number.isFinite(yFinish) && Number.isFinite(yPast200) && Number.isFinite(yPast400));
+  assert.ok(Math.abs(yPast200 - yFinish) < 25, 'Extended terrain 200m past finish must remain smooth with no cliff');
+  assert.ok(Math.abs(yPast400 - yPast200) < 25, 'Extended terrain 400m past finish must remain smooth with no cliff');
+});
+
+test('1024px biome PBR ground profiles adapt relief, roughness, and palette across forest, coastal, alpine, and village biomes', async () => {
+  const { GROUND_TEXTURE_RESOLUTION, getBiomeGroundProfile } = await import('./threeTextures');
+
+  assert.equal(GROUND_TEXTURE_RESOLUTION, 1024, 'Procedural ground PBR maps must be 1024x1024');
+
+  const forest = getBiomeGroundProfile('forest');
+  const coastal = getBiomeGroundProfile('coastal');
+  const alpine = getBiomeGroundProfile('alpine');
+  const village = getBiomeGroundProfile('village');
+
+  assert.equal(forest.biome, 'forest');
+  assert.equal(coastal.biome, 'coastal');
+  assert.equal(alpine.biome, 'alpine');
+  assert.equal(village.biome, 'village');
+
+  // High micro-relief bump scales and pebble/fissure density across biomes
+  assert.ok(forest.bumpScale >= 0.25 && forest.pebbleCount >= 800);
+  assert.ok(coastal.bumpScale >= 0.28 && coastal.pebbleCount >= 1200, 'Coastal limestone trail must have prominent rocky micro-relief');
+  assert.ok(alpine.bumpScale >= 0.28 && alpine.fissureCount >= 40, 'Alpine scree trail must have pronounced stony cracks and relief');
+
+  // Distinct albedo signatures (limestone coastal is brighter than damp dark forest soil)
+  const hexLuma = (hex: string) => {
+    const clean = hex.replace('#', '');
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return 0.299 * r + 0.587 * g + 0.114 * b;
+  };
+  assert.ok(
+    hexLuma(coastal.baseSoilHex) > hexLuma(forest.baseSoilHex) + 30,
+    `Coastal limestone (${coastal.baseSoilHex}) must be much brighter than damp forest soil (${forest.baseSoilHex})`,
+  );
+  assert.ok(forest.pineNeedleCount > coastal.pineNeedleCount && forest.mossClusterCount > coastal.mossClusterCount, 'Forest profile must feature denser pine needles and moss than coastal garrigue');
+  assert.ok(alpine.snowSpeckCount > 0 && coastal.snowSpeckCount === 0, 'Alpine profile must include altitude snow specks while coastal has none');
+});
+
+test('shrub and beach-flag GPU wind configs anchor base vertices while swaying tips, and coastal biome gets sea breeze', async () => {
+  const {
+    SHRUB_WIND_CONFIG,
+    BEACH_FLAG_WIND_CONFIG,
+    computeWindStrengthForWeather,
+    evaluateWindDisplacementCpu,
+  } = await import('./vegetationWind');
+
+  // Anchored base stem vertices
+  const shrubBase = evaluateWindDisplacementCpu({ x: 0, y: 0.0, z: 0 }, { x: 8, z: -20 }, 2.4, 1.4, SHRUB_WIND_CONFIG);
+  assert.equal(shrubBase.flex, 0);
+  assert.equal(shrubBase.dx, 0);
+  assert.equal(shrubBase.dy, 0);
+
+  const flagBase = evaluateWindDisplacementCpu({ x: 0, y: 0.1, z: 0 }, { x: -4, z: -50 }, 3.1, 1.5, BEACH_FLAG_WIND_CONFIG);
+  assert.equal(flagBase.flex, 0);
+  assert.equal(flagBase.dx, 0);
+  assert.equal(flagBase.dy, 0);
+
+  // Swaying tips
+  const shrubTip = evaluateWindDisplacementCpu({ x: 0.72, y: 1.28, z: 0.32 }, { x: 8, z: -20 }, 1.2, 1.4, SHRUB_WIND_CONFIG);
+  const flagTip = evaluateWindDisplacementCpu({ x: 0.78, y: 3.1, z: 0.12 }, { x: -4, z: -50 }, 1.2, 1.4, BEACH_FLAG_WIND_CONFIG);
+  assert.ok(shrubTip.flex > 0.5 && Math.abs(shrubTip.dx) + Math.abs(shrubTip.dz) > 0.01, 'Shrub canopy must sway in the breeze');
+  assert.ok(flagTip.flex > 0.75 && Math.abs(flagTip.dx) + Math.abs(flagTip.dz) > 0.03, 'Beach flag sail must ripple in the wind');
+
+  // Coastal sea-breeze base strength exceeds calm forest floor
+  const forestCalm = computeWindStrengthForWeather(0, 0.2, 'forest');
+  const coastalCalm = computeWindStrengthForWeather(0, 0.2, 'coastal');
+  assert.ok(
+    coastalCalm > forestCalm,
+    `Coastal sea breeze (${coastalCalm.toFixed(2)}) must exceed calm forest wind (${forestCalm.toFixed(2)})`,
+  );
+});
+
+test('0.35s smooth animation crossfades and natural lateral curve lean preserve strict hasWon Victory lock', async () => {
+  const { CROSSFADE_DURATION_SEC, createRunner3D } = await import('./threeRunner');
+  const { CROSSFADE_DURATION_SEC: GLB_CROSSFADE } = await import('./glbRunnerManager');
+
+  assert.equal(CROSSFADE_DURATION_SEC, 0.35);
+  assert.equal(GLB_CROSSFADE, 0.35);
+
+  const rig = createRunner3D(
+    {
+      jerseyColor: '#ff6b00',
+      shortsColor: '#182026',
+      skinColor: '#e8bea3',
+      hairColor: '#261d19',
+      shoeAccent: '#38bdf8',
+      bibText: '7',
+      isPlayer: true,
+      longHair: false,
+      gender: 'male',
+      hasPack: true,
+    },
+    false,
+  );
+
+  // Neutral straight run
+  for (let i = 0; i < 15; i++) {
+    rig.updateAnimation!(0.05, 12.0, false, 0, false, false, 0);
+  }
+  const neutralRoll = rig.torsoPivot.rotation.z;
+
+  // Leaning strongly into a right-hand curve should visibly tilt the torso laterally
+  for (let i = 0; i < 20; i++) {
+    rig.updateAnimation!(0.05, 12.5, false, 0, false, false, 1.0);
+  }
+  const rightCurveRoll = rig.torsoPivot.rotation.z;
+  assert.ok(
+    Math.abs(rightCurveRoll - neutralRoll) > 0.05,
+    `Expected visible lateral curve lean on torso (neutral=${neutralRoll.toFixed(3)}, curve=${rightCurveRoll.toFixed(3)})`,
+  );
+
+  // Triggering hasWon must strictly lock into victory state even when speed drops to 0
+  rig.setHasWon!(true);
+  rig.updateAnimation!(0.05, 0, true, 0, false, false, 0);
+  rig.updateAnimation!(0.25, 0, true, 0, false, false, 0);
+  assert.equal(rig.getAnimState!(), 'victory', 'hasWon must lock animation state to victory');
+  rig.dispose();
+});
+
+test('multi-band distant panoramas produce distinct coastal_cliff, alpine_peak, and wooded_hill ridges with >=125m trail clearance', async () => {
+  const { generateHorizonMountains } = await import('./rules');
+
+  const pathPoints = Array.from({ length: 60 }, (_, i) => ({
+    x: Math.sin(i * 0.14) * 14,
+    y: 0,
+    z: -i * 12,
+    rx: 1,
+    rz: 0,
+    tx: 0,
+    tz: -1,
+  }));
+
+  const verifyBiome = (biome: 'coastal' | 'alpine' | 'forest', expectedStyle: string) => {
+    const specs = generateHorizonMountains(pathPoints, biome, 4242, 125);
+    assert.ok(specs.length >= 24, `${biome} panorama must populate rich mid+far ridges`);
+    const bands = new Set(specs.map((s) => s.depthBand));
+    assert.ok(bands.has('mid') && bands.has('far'), `${biome} panorama must include both mid and far atmospheric bands`);
+    assert.ok(
+      specs.some((s) => s.ridgeStyle === expectedStyle),
+      `${biome} panorama must include ${expectedStyle} ridges`,
+    );
+    for (const m of specs) {
+      let minDist = Infinity;
+      for (const p of pathPoints) {
+        const d = Math.hypot(m.x - p.x, m.z - p.z);
+        if (d < minDist) minDist = d;
+      }
+      assert.ok(
+        minDist >= 125 - 1e-3,
+        `${biome} horizon mountain at (${m.x.toFixed(1)}, ${m.z.toFixed(1)}) breached 125m clearance (got ${minDist.toFixed(1)}m)`,
+      );
+    }
+  };
+
+  verifyBiome('coastal', 'coastal_cliff');
+  verifyBiome('alpine', 'alpine_peak');
+  verifyBiome('forest', 'wooded_hill');
+});
+
+test('every catalog race maps to a valid photorealistic landscape asset and Marseille-Cassis uses the coastal biome', async () => {
+  const { GAME_ASSETS } = await import('./assets');
+
+  assert.ok(GAME_ASSETS.heroSunriseChalets.length > 0, 'Sunrise alpine hero artwork must be registered');
+  assert.ok(GAME_ASSETS.calanquesCoast.length > 0, 'Calanques Mediterranean artwork must be registered');
+
+  const marseille = RACES_CATALOG.find((r) => r.id === 'marseille_cassis_20k');
+  assert.ok(marseille, 'Marseille-Cassis must exist in RACES_CATALOG');
+  assert.equal(marseille.biome, 'coastal', 'Marseille-Cassis must use the coastal Calanques biome');
+  assert.equal(marseille.imageKey, 'calanquesCoast');
+
+  for (const race of RACES_CATALOG) {
+    const assetUrl = GAME_ASSETS[race.imageKey];
+    assert.ok(
+      typeof assetUrl === 'string' && assetUrl.length > 0,
+      `Race "${race.id}" must map to a valid GAME_ASSETS entry (key=${race.imageKey})`,
+    );
+  }
+});

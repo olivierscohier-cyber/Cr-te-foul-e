@@ -3,12 +3,10 @@ import {
   Camera,
   CloudFog,
   CloudRain,
-  Droplets,
-  Flame,
-  Minus,
+  Footprints,
+  Music,
   Pause,
   Play,
-  Plus,
   RotateCcw,
   Sun,
   Ticket,
@@ -16,7 +14,6 @@ import {
   User,
   Volume2,
   VolumeX,
-  Zap,
 } from 'lucide-react';
 import { TERRAIN_META } from '../game/catalog';
 import { ThreeRaceEngine, type CameraViewMode } from '../game/threeRaceEngine';
@@ -26,9 +23,11 @@ import {
   calculateRaceRewards,
   formatRaceTime,
 } from '../game/rules';
-import { soundEngine } from '../game/audio';
+import { getTrackForRace, soundEngine } from '../game/audio';
 import { ElevationProfile } from './ElevationProfile';
-import { SteerGamepad } from './SteerGamepad';
+import { RaceEquipmentBar } from './RaceEquipmentBar';
+import { TouchSteeringPad } from './TouchSteeringPad';
+import { VerticalPaceGauge } from './VerticalPaceGauge';
 import type {
   FinishedRaceOutcome,
   LiveRaceHud,
@@ -64,8 +63,10 @@ export function RaceView({
   const [paused, setPaused] = useState(false);
   const [cameraMode, setCameraMode] = useState<CameraViewMode>('chase');
   const [weatherMode, setWeatherMode] = useState<WeatherMode>('auto');
+  const [musicEnabled, setMusicEnabled] = useState<boolean>(() => soundEngine.isMusicEnabled());
   const [finishedOutcome, setFinishedOutcome] = useState<FinishedRaceOutcome | null>(null);
   const [runSeed, setRunSeed] = useState(0);
+  const raceTrack = useMemo(() => getTrackForRace(race.id), [race.id]);
   const [isLandscapeShort, setIsLandscapeShort] = useState<boolean>(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(orientation: landscape) and (max-height: 540px)').matches
@@ -108,6 +109,7 @@ export function RaceView({
       race.dominantTerrains[0] ?? 'route',
     ],
     currentLane: 1,
+    laneX: 0,
     slope: 0,
     gradePct: 0,
     altitudeM: race.baseAltitudeM,
@@ -117,6 +119,7 @@ export function RaceView({
     overRiver: false,
     isWalking: false,
     boostTimer: 0,
+    activeBoostKind: null,
     hydrationTimer: 0,
     hydrationChargesLeft: 0,
     hydrationMaxCharges: 0,
@@ -127,6 +130,9 @@ export function RaceView({
     weatherLabel: 'Matin brumeux',
     rainIntensity: 0,
     slippedFlash: 0,
+    descentRisk: 0,
+    isBraking: false,
+    isPowerHiking: false,
   });
 
   // Delayed trailing energy ghost bar value
@@ -276,31 +282,35 @@ export function RaceView({
     setRunSeed((n) => n + 1);
   };
 
-  const handleViewportPointer = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (paused || finishedOutcome) return;
-    engineRef.current?.nudgeSteerToScreenX(e.clientX);
-  };
-
   const handleSelectWeatherMode = (nextMode: WeatherMode) => {
     soundEngine.playClick();
     setWeatherMode(nextMode);
     engineRef.current?.setWeatherMode(nextMode);
   };
 
+  const handleToggleMusic = () => {
+    soundEngine.playClick();
+    const next = !musicEnabled;
+    setMusicEnabled(next);
+    soundEngine.setMusicEnabled(next);
+  };
+
   const terrainInfo = TERRAIN_META[hud.currentTerrain];
   const slopePct = Math.round(hud.gradePct);
   const slopeBadgeClass =
-    hud.gradePct >= 8.5
-      ? 'bg-red-500/25 text-red-300 border-red-400/40'
-      : hud.gradePct >= 2.2
-        ? 'bg-orange-500/25 text-orange-300 border-orange-400/40'
-        : hud.gradePct <= -8.5
-          ? 'bg-sky-500/25 text-sky-300 border-sky-400/40'
-          : hud.gradePct <= -2.2
-            ? 'bg-emerald-500/25 text-emerald-300 border-emerald-400/40'
-            : 'bg-white/10 text-white/85 border-white/15';
-  const altRounded = Math.round(hud.altitudeM);
-  const laneLabels = ['G', 'C', 'D'] as const;
+    hud.gradePct >= 14
+      ? 'bg-red-600/50 text-red-100 border-red-400/80'
+      : hud.gradePct >= 8.5
+        ? 'bg-red-500/32 text-red-200 border-red-400/50'
+        : hud.gradePct >= 2.2
+          ? 'bg-orange-500/28 text-orange-200 border-orange-400/45'
+          : hud.gradePct <= -10
+            ? 'bg-violet-600/50 text-violet-100 border-violet-400/80'
+            : hud.gradePct <= -6
+              ? 'bg-sky-500/32 text-sky-200 border-sky-400/50'
+              : hud.gradePct <= -2.2
+                ? 'bg-emerald-500/28 text-emerald-200 border-emerald-400/45'
+                : 'bg-white/10 text-white/85 border-white/15';
 
   const WeatherIcon =
     hud.weatherMood === 'trail_rain'
@@ -319,151 +329,30 @@ export function RaceView({
     hud.animState === 'victory'
       ? 'Victoire !'
       : hud.slippedFlash > 0
-        ? 'Glissade sur sol mouillé !'
+        ? hud.gradePct < -10
+          ? 'Trébuchement en descente !'
+          : 'Glissade sur sol mouillé !'
         : hud.animState === 'stumble'
           ? 'Trébuchement !'
           : hud.energy <= 0 && hud.boostTimer <= 0
-            ? 'Épuisé ! Baisse l’effort ou ravitaille'
-            : hud.effort <= 15
-              ? 'Marche (récupération)'
-              : hud.isWalking
-                ? 'Marche lente'
-                : 'Allure de course';
+            ? 'Épuisé ! Baisse l’allure'
+            : hud.isBraking
+              ? 'Freinage en descente'
+              : hud.isPowerHiking
+                ? 'Marche athlétique'
+                : hud.effort <= 15
+                  ? 'Marche (récup.)'
+                  : hud.isWalking
+                    ? 'Marche lente'
+                    : hud.effort >= 80
+                      ? 'Sprint'
+                      : 'Endurance';
 
-  const renderLaneStrip = (compact = false) => (
-    <div className="grid grid-cols-3 gap-1" aria-label="Terrains par couloir">
-      {([0, 1, 2] as const).map((laneIdx) => {
-        const t = hud.laneTerrains[laneIdx];
-        const meta = TERRAIN_META[t];
-        const active = hud.currentLane === laneIdx;
-        return (
-          <button
-            key={laneIdx}
-            type="button"
-            tabIndex={-1}
-            aria-label={`Aller sur le couloir ${laneLabels[laneIdx]} (${meta.label})`}
-            onClick={(e) => {
-              e.currentTarget.blur();
-              engineRef.current?.selectLane(laneIdx);
-            }}
-            className={`flex items-center justify-center gap-1 rounded-lg border font-bold transition whitespace-nowrap ${
-              compact ? 'px-1.5 py-0.5 text-[10px]' : 'min-h-[30px] px-2 py-1 text-[10px]'
-            } ${
-              active
-                ? 'border-[#f4a261] bg-white/18 text-white'
-                : 'border-white/12 bg-white/6 text-white/70 hover:bg-white/12'
-            }`}
-          >
-            <span
-              className="h-2 w-2 rounded-full shrink-0"
-              style={{ backgroundColor: meta.color }}
-              aria-hidden="true"
-            />
-            <span>{laneLabels[laneIdx]} · {meta.short}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
-
-  const renderEnergyBar = (compact = false) => (
-    <div className={`flex items-center ${compact ? 'gap-2' : 'gap-2.5'}`}>
-      <span
-        className={`shrink-0 font-bold tracking-wider ${
-          compact ? 'text-[10px]' : 'w-14 text-[11px]'
-        } ${hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white/80'}`}
-      >
-        {compact ? 'NRJ' : 'ÉNERGIE'}
-      </span>
-      <div
-        className={`relative flex-1 overflow-hidden rounded-full bg-white/15 ${
-          compact ? 'h-2.5' : 'h-3'
-        } ${hud.energy <= 0 && hud.boostTimer <= 0 ? 'ring-1 ring-red-500/80' : ''}`}
-      >
-        <div
-          className="absolute inset-y-0 left-0 bg-[#f4a261]/70 transition-[width] duration-300"
-          style={{ width: `${Math.max(hud.energy, energyGhostRef.current)}%` }}
-        />
-        <div
-          className={`absolute inset-y-0 left-0 transition-[width] duration-75 ${
-            hud.energy < 22 ? 'bg-red-500' : hud.hydrationTimer > 0 ? 'bg-sky-400' : 'bg-[#2ea06e]'
-          }`}
-          style={{ width: `${hud.energy}%` }}
-        />
-      </div>
-      <span
-        className={`font-mono-num text-right font-bold ${compact ? 'w-9 text-[11px]' : 'w-10 text-xs'} ${
-          hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white'
-        }`}
-      >
-        {hud.energy}%
-      </span>
-    </div>
-  );
-
-  const renderConsumables = (compact = false) => (
-    <div className={`grid flex-1 min-w-0 grid-cols-3 ${compact ? 'gap-1' : 'gap-1.5'}`}>
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Utiliser hydratation"
-        disabled={hud.hydrationChargesLeft <= 0}
-        onClick={(e) => {
-          e.currentTarget.blur();
-          engineRef.current?.useHydration();
-        }}
-        className={`inline-flex flex-col items-center justify-center overflow-hidden whitespace-nowrap rounded-xl border border-sky-400/40 bg-sky-500/20 text-sky-100 transition hover:bg-sky-500/35 disabled:opacity-55 ${
-          compact ? 'h-10 px-1' : 'h-12 px-1.5'
-        }`}
-      >
-        <span className="inline-flex items-center gap-1 text-xs font-bold leading-none">
-          <Droplets className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-          <span className="font-mono-num">{hud.hydrationChargesLeft}</span>
-        </span>
-        <span className="mt-0.5 text-[9px] font-medium text-sky-200/85">Eau</span>
-      </button>
-
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Utiliser poudre énergétique"
-        disabled={hud.powderLeft <= 0}
-        onClick={(e) => {
-          e.currentTarget.blur();
-          engineRef.current?.usePowder();
-        }}
-        className={`inline-flex flex-col items-center justify-center overflow-hidden whitespace-nowrap rounded-xl border border-amber-300/40 bg-amber-500/20 text-amber-100 transition hover:bg-amber-500/35 disabled:opacity-55 ${
-          compact ? 'h-10 px-1' : 'h-12 px-1.5'
-        }`}
-      >
-        <span className="inline-flex items-center gap-1 text-xs font-bold leading-none">
-          <Zap className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-          <span className="font-mono-num">{hud.powderLeft}</span>
-        </span>
-        <span className="mt-0.5 text-[9px] font-medium text-amber-200/85">Poudre</span>
-      </button>
-
-      <button
-        type="button"
-        tabIndex={-1}
-        aria-label="Utiliser gel énergétique"
-        disabled={hud.gelLeft <= 0}
-        onClick={(e) => {
-          e.currentTarget.blur();
-          engineRef.current?.useGel();
-        }}
-        className={`inline-flex flex-col items-center justify-center overflow-hidden whitespace-nowrap rounded-xl border border-[#d9532f]/60 bg-[#d9532f]/30 text-orange-100 transition hover:bg-[#d9532f]/50 disabled:opacity-55 ${
-          compact ? 'h-10 px-1' : 'h-12 px-1.5'
-        }`}
-      >
-        <span className="inline-flex items-center gap-1 text-xs font-bold leading-none">
-          <Flame className="h-3.5 w-3.5 shrink-0 text-[#f4a261]" />
-          <span className="font-mono-num">{hud.gelLeft}</span>
-        </span>
-        <span className="mt-0.5 text-[9px] font-medium text-orange-200/85">Gel</span>
-      </button>
-    </div>
-  );
+  const controlsDisabled = paused || Boolean(finishedOutcome);
+  const showAlertBanner =
+    hud.slippedFlash > 0 ||
+    hud.animState === 'stumble' ||
+    (hud.energy <= 0 && hud.boostTimer <= 0);
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-[#182026] select-none">
@@ -471,39 +360,89 @@ export function RaceView({
       <div
         ref={mountRef}
         data-testid="race-canvas"
-        onPointerDown={handleViewportPointer}
         className="block h-full w-full touch-none"
       />
 
-      {/* World-matched Perimeter HUD (solid/translucent fills, ZERO backdrop-blur over WebGL) */}
-      <div className="pointer-events-none fixed inset-0 flex flex-col justify-between p-2.5 sm:p-3.5 landscape-short:p-2">
-        {/* TOP HUD Row */}
-        <div className="flex items-start justify-between gap-2">
-          {/* Corner 1: Position + Distance + Color-Coded Elevation Profile + Live Slope % & D+ */}
-          <div className="w-[178px] rounded-xl border border-white/15 bg-[#11171a]/88 px-2.5 py-2 text-white shadow-lg sm:w-[238px] sm:px-3 landscape-short:w-[196px] landscape-short:py-1.5">
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono-num text-2xl font-extrabold leading-none sm:text-3xl landscape-short:text-xl">
-                {hud.position}
-                <span className="text-xs font-semibold text-white/70">/{hud.totalParticipants}</span>
+      {/* DUAL-THUMB GESTURAL TOUCH LAYER (Lower screen, 100% transparent, zero opaque bottom bar) */}
+      <div
+        className="pointer-events-none fixed inset-x-0 bottom-0 top-[76px] z-10 grid grid-cols-2 landscape-short:top-[58px]"
+        data-testid="touch-gesture-layer"
+      >
+        {/* Left Thumb: Harmonized Horizontal Steering Pill + Enlarged Relative Touch Zone */}
+        <TouchSteeringPad
+          laneX={hud.laneX}
+          disabled={controlsDisabled}
+          onRelativeDelta={(deltaLaneX) => engineRef.current?.nudgeRelativeLateral(deltaLaneX)}
+        />
+
+        {/* Right Thumb: Vertical Effort / Pace / Braking Touch Zone + Translucent Gauge */}
+        <VerticalPaceGauge
+          effort={hud.effort}
+          paceLabel={paceLabel}
+          isBraking={hud.isBraking}
+          isPowerHiking={hud.isPowerHiking}
+          disabled={controlsDisabled}
+          onEffortChange={(nextEffort) => engineRef.current?.setEffort(nextEffort)}
+        />
+      </div>
+
+      {/* Right-Thumb Circular Equipment Arc (56x56px buttons directly beside the vertical pace gauge) */}
+      <RaceEquipmentBar
+        hydrationChargesLeft={hud.hydrationChargesLeft}
+        hydrationTimer={hud.hydrationTimer}
+        powderLeft={hud.powderLeft}
+        gelLeft={hud.gelLeft}
+        boostTimer={hud.boostTimer}
+        activeBoostKind={hud.activeBoostKind}
+        disabled={controlsDisabled}
+        onUseHydration={() => engineRef.current?.useHydration()}
+        onUsePowder={() => engineRef.current?.usePowder()}
+        onUseGel={() => engineRef.current?.useGel()}
+      />
+
+      {/* COMPACT SAFE-AREA TOP HUD BAR (Zero backdrop-blur over WebGL, keeps bottom 100% open) */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-20 pt-safe pl-safe pr-safe px-2 sm:px-3">
+        <div
+          data-testid="race-top-hud"
+          className="pointer-events-auto mx-auto flex max-w-4xl items-center justify-between gap-2 rounded-2xl border border-white/15 bg-[#11171a]/84 px-2.5 py-1.5 text-white shadow-lg sm:gap-3 sm:px-3.5 sm:py-2 landscape-short:max-w-6xl landscape-short:rounded-xl landscape-short:py-1"
+        >
+          {/* Left cluster: Rank + Distance + D+ */}
+          <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
+            <span className="font-mono-num text-lg font-extrabold leading-none sm:text-2xl landscape-short:text-lg">
+              {hud.position}
+              <span className="text-[10px] font-semibold text-white/65 sm:text-xs">
+                /{hud.totalParticipants}
               </span>
-              <span className="font-mono-num text-xs font-semibold text-white/85 whitespace-nowrap">
+            </span>
+            <div className="flex flex-col leading-tight">
+              <span className="font-mono-num text-[11px] font-bold text-white whitespace-nowrap sm:text-xs">
                 {hud.distanceKm.toFixed(1)}/{hud.totalDistanceKm} km
               </span>
+              <span
+                data-testid="hud-dplus-progress"
+                className="font-mono-num text-[10px] font-semibold text-orange-200/95 whitespace-nowrap"
+              >
+                D+ {hud.climbedGainM}/{hud.totalGainM}m
+              </span>
             </div>
+          </div>
 
-            <div className="mt-1.5 rounded-lg bg-black/25 px-1.5 pt-1 pb-0.5">
-              <ElevationProfile
-                profile={courseProfile}
-                segments={courseSegments}
-                progress={hud.progress}
-                variant="dark"
-                height={isLandscapeShort ? 20 : 32}
-              />
-            </div>
+          {/* Center-Left: Compact Color-Coded Mini Elevation Profile */}
+          <div className="hidden min-w-[78px] max-w-[220px] flex-1 rounded-lg bg-black/30 px-1.5 py-0.5 sm:block landscape-short:block">
+            <ElevationProfile
+              profile={courseProfile}
+              segments={courseSegments}
+              progress={hud.progress}
+              variant="dark"
+              height={isLandscapeShort ? 22 : 28}
+            />
+          </div>
 
+          {/* Center-Right: Live Slope % + Speed + Endurance Bar */}
+          <div className="flex min-w-0 flex-1 flex-col gap-1 sm:max-w-[280px]">
             <div
               data-testid="hud-elevation-stats"
-              className="mt-1.5 flex items-center justify-between gap-1.5 text-[10px] font-medium text-white/85 sm:text-[11px]"
+              className="flex items-center justify-between gap-1.5 text-[10px] sm:text-[11px]"
             >
               <span className="inline-flex items-center gap-1 whitespace-nowrap">
                 <span
@@ -512,57 +451,61 @@ export function RaceView({
                 >
                   {slopePct > 0 ? `+${slopePct}%` : `${slopePct}%`}
                 </span>
-                <span className="font-mono-num text-white/75">{altRounded}m</span>
-              </span>
-              <span className="font-mono-num whitespace-nowrap font-semibold text-white">
-                {hud.speedKmh.toFixed(1)} km/h
-              </span>
-            </div>
-
-            <div className="mt-1 flex items-center justify-between gap-1.5 text-[10px] text-white/75">
-              <span
-                data-testid="hud-dplus-progress"
-                className="font-mono-num whitespace-nowrap font-semibold text-orange-200/95"
-              >
-                D+ {hud.climbedGainM}/{hud.totalGainM}m
-              </span>
-              {!isLandscapeShort ? (
-                <span
-                  data-testid="hud-weather-label"
-                  className={`inline-flex shrink-0 items-center gap-1 font-semibold ${weatherColorClass}`}
-                >
-                  <WeatherIcon className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{hud.weatherLabel}</span>
+                <span className="font-mono-num font-semibold text-white">
+                  {hud.speedKmh.toFixed(1)} km/h
                 </span>
-              ) : (
-                <span className="truncate text-[9.5px] text-white/65">{terrainInfo.short}</span>
-              )}
+              </span>
+              <span
+                data-testid="hud-weather-label"
+                className={`hidden items-center gap-1 text-[10px] font-semibold md:inline-flex ${weatherColorClass}`}
+              >
+                <WeatherIcon className="h-3 w-3 shrink-0" />
+                <span className="truncate">{terrainInfo.short}</span>
+              </span>
             </div>
 
-            {!isLandscapeShort && (
-              <div className="mt-0.5 flex items-center justify-between gap-1 text-[9.5px] text-white/60">
-                <span className="truncate">{terrainInfo.label}</span>
-                {hud.overRiver ? (
-                  <span className="shrink-0 font-semibold text-sky-300">Pont</span>
-                ) : hud.inMud ? (
-                  <span className="shrink-0 font-semibold text-amber-300">Boue</span>
-                ) : hud.rainIntensity > 0.35 ? (
-                  <span className="shrink-0 font-semibold text-sky-200/85">Sol glissant</span>
-                ) : null}
+            {/* Compact Endurance Bar */}
+            <div className="flex items-center gap-1.5" aria-label={`Endurance ${hud.energy}%`}>
+              <span
+                className={`shrink-0 text-[9px] font-bold tracking-wider ${
+                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white/70'
+                }`}
+              >
+                NRJ
+              </span>
+              <div
+                className={`relative h-2 flex-1 overflow-hidden rounded-full bg-white/15 ${
+                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'ring-1 ring-red-500/80' : ''
+                }`}
+              >
+                <div
+                  className="absolute inset-y-0 left-0 bg-[#f4a261]/70 transition-[width] duration-300"
+                  style={{ width: `${Math.max(hud.energy, energyGhostRef.current)}%` }}
+                />
+                <div
+                  className={`absolute inset-y-0 left-0 transition-[width] duration-75 ${
+                    hud.energy < 22
+                      ? 'bg-red-500'
+                      : hud.hydrationTimer > 0
+                        ? 'bg-sky-400'
+                        : 'bg-[#2ea06e]'
+                  }`}
+                  style={{ width: `${hud.energy}%` }}
+                />
               </div>
-            )}
+              <span
+                data-testid="hud-energy-pct"
+                className={`font-mono-num w-8 text-right text-[10px] font-bold ${
+                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white'
+                }`}
+              >
+                {hud.energy}%
+              </span>
+            </div>
           </div>
 
-          {/* Landscape-short TOP-CENTER strip: clickable lanes + energy bar (leaves center bottom 100% unobstructed!) */}
-          {isLandscapeShort && (
-            <div className="pointer-events-auto flex flex-1 max-w-[300px] flex-col gap-1 rounded-xl border border-white/15 bg-[#11171a]/88 px-2.5 py-1.5 text-white shadow-lg">
-              {renderLaneStrip(true)}
-              {renderEnergyBar(true)}
-            </div>
-          )}
-
-          {/* Corner 2: Gender toggle + Camera + Sound + Pause */}
-          <div className="pointer-events-auto flex items-center gap-1 sm:gap-1.5">
+          {/* Right cluster: Utility buttons (Gender, Camera, Mute, Pause) */}
+          <div className="ml-auto flex shrink-0 items-center gap-1">
             <button
               type="button"
               tabIndex={-1}
@@ -573,17 +516,14 @@ export function RaceView({
                 e.currentTarget.blur();
                 handleTogglePlayerSex();
               }}
-              className={`flex h-9 items-center gap-1 rounded-xl border px-2 text-[11px] font-bold transition sm:h-10 sm:px-2.5 landscape-short:h-8 ${
+              className={`flex h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-bold transition sm:h-9 landscape-short:h-7 landscape-short:px-1.5 ${
                 playerIsFemale
                   ? 'border-[#f4a261]/60 bg-[#d9532f]/90 text-white hover:bg-[#b8401f]'
-                  : 'border-white/20 bg-[#11171a]/88 text-white hover:bg-[#2b353c]'
+                  : 'border-white/18 bg-white/8 text-white hover:bg-white/18'
               }`}
             >
               <User className="h-3.5 w-3.5 shrink-0" />
-              <span className="sm:hidden landscape-short:inline">{playerIsFemale ? 'F' : 'H'}</span>
-              <span className="hidden sm:inline landscape-short:hidden">
-                {playerIsFemale ? 'Femme' : 'Homme'}
-              </span>
+              <span>{playerIsFemale ? 'F' : 'H'}</span>
             </button>
             <button
               type="button"
@@ -593,16 +533,13 @@ export function RaceView({
                 e.currentTarget.blur();
                 handleToggleCamera();
               }}
-              className={`flex h-9 w-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-semibold transition sm:h-10 sm:w-auto sm:px-2.5 landscape-short:h-8 landscape-short:w-8 landscape-short:px-0 ${
+              className={`flex h-8 w-8 items-center justify-center rounded-lg border transition sm:h-9 sm:w-9 landscape-short:h-7 landscape-short:w-7 ${
                 cameraMode === 'panorama'
                   ? 'border-[#f4a261]/70 bg-[#d9532f] text-white'
-                  : 'border-white/20 bg-[#11171a]/88 text-white hover:bg-[#2b353c]'
+                  : 'border-white/18 bg-white/8 text-white hover:bg-white/18'
               }`}
             >
-              <Camera className="h-4 w-4" />
-              <span className="hidden sm:inline landscape-short:hidden">
-                {cameraMode === 'panorama' ? 'Panorama' : 'Course'}
-              </span>
+              <Camera className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
             </button>
             <button
               type="button"
@@ -612,9 +549,13 @@ export function RaceView({
                 e.currentTarget.blur();
                 onToggleMute();
               }}
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/20 bg-[#11171a]/88 text-white transition hover:bg-[#2b353c] sm:h-10 sm:w-10 landscape-short:h-8 landscape-short:w-8"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/18 bg-white/8 text-white transition hover:bg-white/18 sm:h-9 sm:w-9 landscape-short:h-7 landscape-short:w-7"
             >
-              {state.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+              {state.muted ? (
+                <VolumeX className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              )}
             </button>
             <button
               type="button"
@@ -624,135 +565,64 @@ export function RaceView({
                 e.currentTarget.blur();
                 togglePause();
               }}
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/20 bg-[#11171a]/88 text-white transition hover:bg-[#2b353c] sm:h-10 sm:w-10 landscape-short:h-8 landscape-short:w-8"
+              className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/18 bg-white/8 text-white transition hover:bg-white/18 sm:h-9 sm:w-9 landscape-short:h-7 landscape-short:w-7"
             >
-              {paused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+              {paused ? (
+                <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              ) : (
+                <Pause className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
+              )}
             </button>
           </div>
         </div>
 
-        {/* BOTTOM HUD: Single mounted variant (Portrait/Desktop vs Landscape Dual-Thumb Cockpit) */}
-        {!isLandscapeShort ? (
-          <div className="pointer-events-auto mx-auto w-full max-w-xl space-y-2 rounded-2xl border border-white/15 bg-[#11171a]/90 p-2.5 text-white shadow-xl sm:p-3">
-            {renderLaneStrip(false)}
-            {renderEnergyBar(false)}
-
-            {/* Effort Bar Slider */}
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label="Diminuer l'effort"
-                onClick={() => engineRef.current?.adjustEffort(-10)}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22"
-              >
-                <Minus className="h-4 w-4" />
-              </button>
-              <div className="flex-1 min-w-0">
-                <div className="mb-0.5 flex items-center justify-between gap-2 text-[10px] font-semibold text-white/75">
-                  <span
-                    className={`truncate ${
-                      hud.energy <= 0 && hud.boostTimer <= 0 && hud.animState !== 'stumble'
-                        ? 'font-bold text-red-300'
-                        : ''
-                    }`}
-                  >
-                    {paceLabel}
-                  </span>
-                  <span className="font-mono-num shrink-0 text-white">Effort {hud.effort}%</span>
-                </div>
-                <input
-                  type="range"
-                  aria-label="Barre d'effort"
-                  min={0}
-                  max={100}
-                  value={hud.effort}
-                  onChange={(e) => engineRef.current?.setEffort(Number(e.target.value))}
-                  className="effort-slider w-full"
-                />
-              </div>
-              <button
-                type="button"
-                tabIndex={-1}
-                aria-label="Augmenter l'effort"
-                onClick={() => engineRef.current?.adjustEffort(10)}
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22"
-              >
-                <Plus className="h-4 w-4" />
-              </button>
-            </div>
-
-            {/* Left Thumb Virtual Gamepad + Right Thumb 3-Column Consumables */}
-            <div className="flex items-center gap-2 pt-0.5">
-              <div className="shrink-0">
-                <SteerGamepad onAxisChange={(axis) => engineRef.current?.setAnalogSteer(axis)} />
-              </div>
-              {renderConsumables(false)}
-            </div>
-          </div>
-        ) : (
-          /* LANDSCAPE MOBILE SPLIT DUAL-THUMB COCKPIT (Center trail stays 100% open!) */
-          <div className="flex items-end justify-between gap-3">
-            {/* Bottom-Left Thumb: Tactile Steering Gamepad */}
-            <div className="pointer-events-auto flex flex-col items-start gap-1">
-              <span className="rounded-md bg-[#11171a]/75 px-2 py-0.5 text-[10px] font-semibold text-white/80">
-                Direction
-              </span>
-              <SteerGamepad
-                compact
-                onAxisChange={(axis) => engineRef.current?.setAnalogSteer(axis)}
+        {/* Sub-top slim row: Portrait mini-profile fallback + Discreet Downhill Danger Gauge / Alerts */}
+        <div className="mx-auto mt-1.5 flex max-w-4xl items-start justify-start gap-2 landscape-short:max-w-6xl">
+          <div className="flex flex-col items-start gap-1">
+            <div className="w-[152px] rounded-lg border border-white/12 bg-[#11171a]/75 px-1.5 py-0.5 sm:hidden landscape-short:hidden">
+              <ElevationProfile
+                profile={courseProfile}
+                segments={courseSegments}
+                progress={hud.progress}
+                variant="dark"
+                height={20}
               />
             </div>
 
-            {/* Bottom-Right Thumb: Compact Effort + Consumables */}
-            <div className="pointer-events-auto w-[264px] space-y-1.5 rounded-2xl border border-white/15 bg-[#11171a]/88 p-2 text-white shadow-xl">
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label="Diminuer l'effort"
-                  onClick={() => engineRef.current?.adjustEffort(-10)}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22"
-                >
-                  <Minus className="h-3.5 w-3.5" />
-                </button>
-                <div className="flex-1 min-w-0">
-                  <div className="mb-0.5 flex items-center justify-between gap-1 text-[10px] font-semibold text-white/75">
-                    <span
-                      className={`truncate ${
-                        hud.energy <= 0 && hud.boostTimer <= 0 && hud.animState !== 'stumble'
-                          ? 'font-bold text-red-300'
-                          : ''
-                      }`}
-                    >
-                      {paceLabel}
-                    </span>
-                    <span className="font-mono-num shrink-0 text-white">{hud.effort}%</span>
-                  </div>
-                  <input
-                    type="range"
-                    aria-label="Barre d'effort paysage"
-                    min={0}
-                    max={100}
-                    value={hud.effort}
-                    onChange={(e) => engineRef.current?.setEffort(Number(e.target.value))}
-                    className="effort-slider w-full"
+            {hud.descentRisk >= 0.25 && (
+              <div
+                data-testid="hud-descent-risk"
+                className={`w-[168px] rounded-xl border px-2 py-1 shadow-md ${
+                  hud.descentRisk >= 0.65
+                    ? 'border-red-400/80 bg-red-900/78 text-red-100'
+                    : 'border-amber-400/70 bg-[#11171a]/82 text-orange-100'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-1 text-[10px] font-bold leading-none">
+                  <span className="inline-flex items-center gap-1">
+                    <Footprints className="h-3 w-3 shrink-0" />
+                    <span>{hud.descentRisk >= 0.65 ? 'Risque chute !' : 'Freine · Adhérence'}</span>
+                  </span>
+                  <span className="font-mono-num">{Math.round(hud.descentRisk * 100)}%</span>
+                </div>
+                <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-black/45">
+                  <div
+                    className={`h-full transition-[width] duration-100 ${
+                      hud.descentRisk >= 0.65 ? 'bg-red-500' : 'bg-amber-400'
+                    }`}
+                    style={{ width: `${Math.min(100, Math.round(hud.descentRisk * 100))}%` }}
                   />
                 </div>
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  aria-label="Augmenter l'effort"
-                  onClick={() => engineRef.current?.adjustEffort(10)}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/12 text-white hover:bg-white/22"
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                </button>
               </div>
-              {renderConsumables(true)}
-            </div>
+            )}
+
+            {showAlertBanner && (
+              <div className="rounded-lg border border-red-400/60 bg-red-950/80 px-2 py-0.5 text-[10px] font-bold text-red-100 shadow">
+                {paceLabel}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
 
       {/* Pause Modal */}
@@ -818,6 +688,29 @@ export function RaceView({
                   </button>
                 ))}
               </div>
+            </div>
+            <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-[#dfe4e8] bg-[#f4f5f6] px-3 py-2 text-left">
+              <div className="min-w-0">
+                <span className="flex items-center gap-1.5 text-xs font-bold text-[#2b353c]">
+                  <Music className="h-3.5 w-3.5 shrink-0 text-[#d9532f]" />
+                  <span className="truncate">{raceTrack.title}</span>
+                </span>
+                <span className="block truncate text-[10px] text-[#556068]">
+                  {raceTrack.mood} · {raceTrack.bpm} BPM
+                </span>
+              </div>
+              <button
+                type="button"
+                data-testid="race-music-toggle"
+                onClick={handleToggleMusic}
+                className={`min-h-[30px] shrink-0 rounded-lg px-3 text-xs font-bold transition ${
+                  musicEnabled
+                    ? 'bg-[#11171a] text-white'
+                    : 'border border-[#cfd6db] bg-white text-[#556068]'
+                }`}
+              >
+                {musicEnabled ? 'Activée' : 'Coupée'}
+              </button>
             </div>
             <div className="mt-4 space-y-2">
               <button

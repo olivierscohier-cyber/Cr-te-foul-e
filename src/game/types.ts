@@ -38,7 +38,18 @@ export interface EquipmentItem {
   efficiencyBonus?: number;
 }
 
-export type RaceBiome = 'village' | 'forest' | 'alpine';
+export type RaceBiome = 'village' | 'forest' | 'alpine' | 'coastal';
+
+export type RaceImageKey =
+  | 'villageRoad'
+  | 'forestTrail'
+  | 'snowGlacier'
+  | 'heroAlpine'
+  | 'calanquesCoast'
+  | 'alpineRidges'
+  | 'basqueCausses'
+  | 'volcanicReunion'
+  | 'sierraCanyon';
 
 export interface RaceDefinition {
   id: string;
@@ -57,7 +68,7 @@ export interface RaceDefinition {
   biome: RaceBiome;
   dominantTerrains: TerrainType[];
   description: string;
-  imageKey: 'villageRoad' | 'forestTrail' | 'snowGlacier' | 'heroAlpine';
+  imageKey: RaceImageKey;
   prestigeLabel: string;
 }
 
@@ -156,6 +167,7 @@ export interface LiveRaceHud {
   currentTerrain: TerrainType;
   laneTerrains: [TerrainType, TerrainType, TerrainType];
   currentLane: 0 | 1 | 2;
+  laneX: number; // -0.88..+0.88 lateral position on trail
   slope: number;
   gradePct: number;
   altitudeM: number;
@@ -166,6 +178,7 @@ export interface LiveRaceHud {
   isWalking: boolean;
   animState?: 'walk' | 'jog' | 'stumble' | 'victory';
   boostTimer: number;
+  activeBoostKind: 'powder' | 'gel' | null;
   hydrationTimer: number;
   hydrationChargesLeft: number;
   hydrationMaxCharges: number;
@@ -176,6 +189,9 @@ export interface LiveRaceHud {
   weatherLabel: string;
   rainIntensity: number; // 0..1
   slippedFlash: number; // >0 briefly after a wet-ground slip
+  descentRisk: number; // 0..1 downhill fall/stumble risk index (only >0 on steep descents <-10%)
+  isBraking: boolean; // true when actively braking in a steep descent
+  isPowerHiking: boolean; // true when auto-switching to power-hiking walk in a steep climb
 }
 
 export interface FinishedRaceOutcome {
