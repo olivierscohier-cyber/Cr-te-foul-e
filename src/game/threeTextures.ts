@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { RaceBiome, TerrainType } from './types';
+import { applyTrailSurfaceShader, applyTriplanarRockShader } from './terrainShaders';
 
 /** High-resolution procedural PBR ground texture size (1024x1024) for crisp pebbles, fissures, roots & soil grain. */
 export const GROUND_TEXTURE_RESOLUTION = 1024;
@@ -37,6 +38,32 @@ export interface BiomeGroundProfile {
  * - village : warm sunlit country dirt/gravel singletrack with grassy verges
  */
 export function getBiomeGroundProfile(biome: RaceBiome): BiomeGroundProfile {
+  if (biome === 'desert') {
+    return {
+      biome: 'desert',
+      resolution: GROUND_TEXTURE_RESOLUTION,
+      baseSoilHex: '#d5a464',
+      warmMottleRgba: 'rgba(232,182,112,0.40)',
+      darkMottleRgba: 'rgba(168,112,56,0.34)',
+      shoulderTintRgba: 'rgba(176,138,78,0.36)',
+      centerTrackRgba: 'rgba(242,204,142,0.45)',
+      gritColors: ['#e8c084', '#c58d4d', '#dfb272', '#a8703b', '#f2d39c'],
+      pebbleColors: ['#cfa168', '#b8834d', '#e3bd87', '#9c6c3e', '#d6ae77', '#865b35'],
+      pebbleCount: 1380,
+      fissureCount: 52,
+      rootCount: 0,
+      pineNeedleCount: 0,
+      mossClusterCount: 28,
+      mossRgbaA: 'rgba(142,134,76,0.34)',
+      mossRgbaB: 'rgba(164,148,88,0.28)',
+      snowSpeckCount: 0,
+      bumpScale: 0.29,
+      baseRoughness: 0.96,
+      stoneRoughnessHex: '#969696',
+      soilRoughnessHex: '#f0f0f0',
+      rockPaletteHex: { base: '#c98b52', toneOffsetR: 34, toneOffsetG: 14, toneOffsetB: -12 },
+    };
+  }
   if (biome === 'coastal') {
     return {
       biome: 'coastal',
@@ -556,7 +583,7 @@ export function createProceduralTextureSet(
   {
     const S = GROUND_TEXTURE_RESOLUTION;
     const r = makeSeededRand(biome === 'coastal' ? 109 : 101);
-    rtCol.fillStyle = biome === 'coastal' ? '#63686c' : '#474e56';
+    rtCol.fillStyle = biome === 'coastal' ? '#51565b' : '#393f46';
     rtCol.fillRect(0, 0, S, S);
     rtBum.fillStyle = '#808080';
     rtBum.fillRect(0, 0, S, S);
@@ -564,42 +591,42 @@ export function createProceduralTextureSet(
     rtRgh.fillRect(0, 0, S, S);
 
     // Subtle tire wear ruts (smoother polished aggregate -> lower roughness)
-    rtCol.fillStyle = 'rgba(26,30,35,0.24)';
-    rtCol.fillRect(S * 0.18, 0, S * 0.17, S);
-    rtCol.fillRect(S * 0.65, 0, S * 0.17, S);
-    rtRgh.fillStyle = '#a8a8a8';
-    rtRgh.fillRect(S * 0.18, 0, S * 0.17, S);
-    rtRgh.fillRect(S * 0.65, 0, S * 0.17, S);
+    rtCol.fillStyle = 'rgba(20,24,28,0.26)';
+    rtCol.fillRect(S * 0.16, 0, S * 0.18, S);
+    rtCol.fillRect(S * 0.66, 0, S * 0.18, S);
+    rtRgh.fillStyle = '#a4a4a4';
+    rtRgh.fillRect(S * 0.16, 0, S * 0.18, S);
+    rtRgh.fillRect(S * 0.66, 0, S * 0.18, S);
 
     drawNoiseDots(
       rtCol,
       S,
       r,
-      9500,
+      11000,
       biome === 'coastal'
-        ? ['#4e5459', '#777c80', '#8d908e', '#3c4044']
-        : ['#343a40', '#58616a', '#6b727a', '#2b3036'],
+        ? ['#3f4449', '#64696e', '#7c8080', '#2e3236']
+        : ['#282d33', '#495159', '#5e656d', '#1f2429'],
       1.0,
-      3.4,
+      3.5,
     );
-    drawNoiseDots(rtBum, S, r, 8500, ['#4d4d4d', '#b8b8b8', '#707070', '#d0d0d0'], 0.9, 3.0);
-    drawNoiseDots(rtRgh, S, r, 4200, ['#9c9c9c', '#ececec', '#c2c2c2'], 1.0, 3.2);
+    drawNoiseDots(rtBum, S, r, 9200, ['#464646', '#bcbcbc', '#6d6d6d', '#d4d4d4'], 0.9, 3.0);
+    drawNoiseDots(rtRgh, S, r, 4800, ['#989898', '#ececec', '#c2c2c2'], 1.0, 3.2);
 
-    // Subtle weathered hairline road cracks
-    rtCol.strokeStyle = 'rgba(22,25,28,0.52)';
-    rtBum.strokeStyle = '#202020';
-    for (let c = 0; c < 18; c++) {
+    // Realistic weathered hairline tar & frost cracks across the macadam
+    rtCol.strokeStyle = 'rgba(18,20,23,0.58)';
+    rtBum.strokeStyle = '#1c1c1c';
+    for (let c = 0; c < 24; c++) {
       let cx = r() * S;
       let cy = r() * S;
-      rtCol.lineWidth = 2.0;
-      rtBum.lineWidth = 3.0;
+      rtCol.lineWidth = 1.8 + r() * 1.1;
+      rtBum.lineWidth = 2.8;
       rtCol.beginPath();
       rtBum.beginPath();
       rtCol.moveTo(cx, cy);
       rtBum.moveTo(cx, cy);
       for (let k = 0; k < 5; k++) {
-        cx += (r() - 0.5) * 70;
-        cy += 25 + r() * 48;
+        cx += (r() - 0.5) * 74;
+        cy += 24 + r() * 50;
         rtCol.lineTo(cx, cy);
         rtBum.lineTo(cx, cy);
       }
@@ -607,16 +634,8 @@ export function createProceduralTextureSet(
       rtBum.stroke();
     }
 
-    // Crisp road dashed markings
-    rtCol.fillStyle = 'rgba(241,245,249,0.82)';
-    rtCol.fillRect(S * 0.478, S * 0.08, S * 0.044, S * 0.34);
-    rtCol.fillRect(S * 0.478, S * 0.58, S * 0.044, S * 0.34);
-
-    // Dusty gravel shoulder weathering
-    const edgeTint = biome === 'coastal' ? 'rgba(218,200,164,0.36)' : 'rgba(130,126,112,0.24)';
-    rtCol.fillStyle = edgeTint;
-    rtCol.fillRect(0, 0, S * 0.06, S);
-    rtCol.fillRect(S * 0.94, 0, S * 0.06, S);
+    // Subtle aggregate grit speckles (discreet dashed road centerline is rendered once in world-space road shader!)
+    drawNoiseDots(rtCol, S, r, 1400, ['#7f858b', '#939799', '#25292e'], 0.8, 2.0);
   }
   const routeMat = registerMat(
     new THREE.MeshStandardMaterial({
@@ -907,9 +926,11 @@ export function createProceduralTextureSet(
       S,
       r,
       9800,
-      biome === 'coastal'
-        ? ['#e6dcc8', '#a08762', '#cbb792', '#826b4c', '#f2ece0']
-        : ['#3b4d56', '#768f9c', '#98aeb8', '#2d3d45', '#7e7a72'],
+      biome === 'desert'
+        ? ['#e6ba78', '#b87c42', '#d4a05e', '#945f32', '#f2cf96']
+        : biome === 'coastal'
+          ? ['#e6dcc8', '#a08762', '#cbb792', '#826b4c', '#f2ece0']
+          : ['#3b4d56', '#768f9c', '#98aeb8', '#2d3d45', '#7e7a72'],
       1.0,
       4.0,
     );
@@ -928,14 +949,14 @@ export function createProceduralTextureSet(
     }),
   );
 
-  // --- 7. PLAINE (1024x1024 sunlit meadow & golden earth singletrack with tiny daisies + bump/roughness) ---
+  // --- 7. PLAINE (1024x1024 sunlit meadow or golden Saharan desert reg singletrack + bump/roughness) ---
   const [plColC, plCol] = createCanvas(GROUND_TEXTURE_RESOLUTION);
   const [plBumC, plBum] = createCanvas(GROUND_TEXTURE_RESOLUTION);
   const [plRghC, plRgh] = createCanvas(GROUND_TEXTURE_RESOLUTION);
   {
     const S = GROUND_TEXTURE_RESOLUTION;
-    const r = makeSeededRand(707);
-    plCol.fillStyle = biome === 'coastal' ? '#7b8749' : '#587b35';
+    const r = makeSeededRand(biome === 'desert' ? 727 : 707);
+    plCol.fillStyle = biome === 'desert' ? '#d49f5c' : biome === 'coastal' ? '#7b8749' : '#587b35';
     plCol.fillRect(0, 0, S, S);
     plBum.fillStyle = '#808080';
     plBum.fillRect(0, 0, S, S);
@@ -943,25 +964,44 @@ export function createProceduralTextureSet(
     plRgh.fillRect(0, 0, S, S);
 
     const pathG = plCol.createLinearGradient(S * 0.22, 0, S * 0.78, 0);
-    pathG.addColorStop(0, 'rgba(154,126,82,0)');
-    pathG.addColorStop(0.26, 'rgba(154,126,82,0.88)');
-    pathG.addColorStop(0.74, 'rgba(154,126,82,0.88)');
-    pathG.addColorStop(1, 'rgba(154,126,82,0)');
+    if (biome === 'desert') {
+      pathG.addColorStop(0, 'rgba(228,184,116,0)');
+      pathG.addColorStop(0.26, 'rgba(234,192,126,0.9)');
+      pathG.addColorStop(0.74, 'rgba(234,192,126,0.9)');
+      pathG.addColorStop(1, 'rgba(228,184,116,0)');
+    } else {
+      pathG.addColorStop(0, 'rgba(154,126,82,0)');
+      pathG.addColorStop(0.26, 'rgba(154,126,82,0.88)');
+      pathG.addColorStop(0.74, 'rgba(154,126,82,0.88)');
+      pathG.addColorStop(1, 'rgba(154,126,82,0)');
+    }
     plCol.fillStyle = pathG;
     plCol.fillRect(S * 0.22, 0, S * 0.56, S);
 
-    drawNoiseDots(plCol, S, r, 8400, ['#436226', '#729747', '#89ad59', '#8c7448', '#b09464'], 1.1, 4.0);
+    drawNoiseDots(
+      plCol,
+      S,
+      r,
+      8400,
+      biome === 'desert'
+        ? ['#ba8346', '#e0b372', '#f0cf98', '#9f6c39', '#cca064']
+        : ['#436226', '#729747', '#89ad59', '#8c7448', '#b09464'],
+      1.1,
+      4.0,
+    );
     drawNoiseDots(plBum, S, r, 7200, ['#484848', '#cccccc', '#747474'], 1.0, 3.8);
     drawNoiseDots(plRgh, S, r, 4600, ['#a2a2a2', '#f4f4f4', '#cbcbcb'], 1.1, 3.6);
 
-    // Meadow wildflowers along grass shoulders
-    for (let i = 0; i < 120; i++) {
-      const dx = r() < 0.5 ? r() * (S * 0.24) : S * 0.76 + r() * (S * 0.24);
-      const dy = r() * S;
-      plCol.fillStyle = r() < 0.55 ? '#fef08a' : '#ffffff';
-      plCol.beginPath();
-      plCol.arc(dx, dy, 3.2 + r() * 2.0, 0, Math.PI * 2);
-      plCol.fill();
+    // Meadow wildflowers along grass shoulders (omitted in arid Saharan desert)
+    if (biome !== 'desert') {
+      for (let i = 0; i < 120; i++) {
+        const dx = r() < 0.5 ? r() * (S * 0.24) : S * 0.76 + r() * (S * 0.24);
+        const dy = r() * S;
+        plCol.fillStyle = r() < 0.55 ? '#fef08a' : '#ffffff';
+        plCol.beginPath();
+        plCol.arc(dx, dy, 3.2 + r() * 2.0, 0, Math.PI * 2);
+        plCol.fill();
+      }
     }
   }
   const plainMat = registerMat(
@@ -1235,17 +1275,32 @@ export function createProceduralTextureSet(
     }),
   );
 
+  // Apply world-space triplanar mapping to boulders & road-edge stonework (zero UV stretching!)
+  applyTriplanarRockShader(stoneMaterial, 0.52);
+  applyTriplanarRockShader(rockMaterial, 0.44);
+
+  const terrainMaterials: Record<TerrainType, THREE.MeshStandardMaterial> = {
+    route: routeMat,
+    foret: forestMat,
+    roche: rockLaneMat,
+    neige: snowMat,
+    montee: climbMat,
+    descente: descentMat,
+    plaine: plainMat,
+  };
+
+  // Inject world-space Perlin organic surface blending, edge grass encroachment,
+  // discreet road-only centerline, and smooth road <-> natural trail transitions
+  for (const [terrainKey, mat] of Object.entries(terrainMaterials) as [
+    TerrainType,
+    THREE.MeshStandardMaterial,
+  ][]) {
+    applyTrailSurfaceShader(mat, { terrain: terrainKey, biome });
+  }
+
   return {
     biome,
-    terrainMaterials: {
-      route: routeMat,
-      foret: forestMat,
-      roche: rockLaneMat,
-      neige: snowMat,
-      montee: climbMat,
-      descente: descentMat,
-      plaine: plainMat,
-    },
+    terrainMaterials,
     mudMaterial,
     riverMaterial,
     riverTexture,

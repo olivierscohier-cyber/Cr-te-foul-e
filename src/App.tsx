@@ -5,7 +5,7 @@ import { RaceHub } from './components/RaceHub';
 import { RaceView } from './components/RaceView';
 import { AD_REWARD_MONEY, getRaceById } from './game/catalog';
 import { applyDailyReward, createInitialSaveState } from './game/rules';
-import { clearSaveState, loadSaveState, persistSaveState } from './game/storage';
+import { clearSaveState, loadSaveState, persistSaveState, saveLastRaceRank } from './game/storage';
 import { soundEngine } from './game/audio';
 import { sharedGLBRunnerManager } from './game/glbRunnerManager';
 import type { DailyRewardGrant, FinishedRaceOutcome, RaceDefinition, SaveState, Sex } from './game/types';
@@ -74,6 +74,7 @@ export default function App() {
   };
 
   const handleFinishRace = (outcome: FinishedRaceOutcome) => {
+    saveLastRaceRank(outcome.position);
     const race = getRaceById(outcome.raceId);
     setSave((prev) => {
       const best = prev.bestPositions[outcome.raceId];

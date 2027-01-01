@@ -10,5 +10,11 @@ export const GAME_ASSETS = {
   basqueCausses: './src/assets/images/race_basque_causses_1798716558609.jpg',
   volcanicReunion: './src/assets/images/race_volcanic_reunion_1798716559266.jpg',
   sierraCanyon: './src/assets/images/race_sierra_canyon_1798716557670.jpg',
+  kilometreVertical: './src/assets/images/race_kilometre_vertical_1798817587781.jpg',
+  hardrockSanJuan: './src/assets/images/race_hardrock_100_1798817588704.jpg',
+  barkleyForest: './src/assets/images/race_barkley_marathons_1798817589642.jpg',
+  saharaSables: './src/assets/images/race_marathon_sables_1798817590125.jpg',
+  torAosta: './src/assets/images/race_tor_des_geants_1798817591635.jpg',
+  transpyreneeGr10: './src/assets/images/race_transpyrenee_1798817590806.jpg',
   courtBrawlAd: './src/assets/images/courtbrawl_ad_banner_1798568316125.jpg',
 } as const;

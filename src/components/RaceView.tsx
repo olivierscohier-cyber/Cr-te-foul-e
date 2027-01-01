@@ -18,9 +18,11 @@ import {
 import { TERRAIN_META } from '../game/catalog';
 import { ThreeRaceEngine, type CameraViewMode } from '../game/threeRaceEngine';
 import {
+  COUNTDOWN_DURATION_SEC,
   buildCourseElevationProfile,
   buildRaceCourse,
   calculateRaceRewards,
+  computeStartPosition,
   formatRaceTime,
 } from '../game/rules';
 import { getTrackForRace, soundEngine } from '../game/audio';
@@ -91,17 +93,21 @@ export function RaceView({
     [race, courseProfile],
   );
 
+  const initialGridRank = computeStartPosition(state.lastRacePosition, race.botCount + 1);
   const [hud, setHud] = useState<LiveRaceHud>({
     elapsedSeconds: 0,
     durationSeconds: race.durationSeconds,
     distanceKm: 0,
     totalDistanceKm: race.distanceKm,
     progress: 0,
-    position: 1,
+    position: initialGridRank,
     totalParticipants: race.botCount + 1,
     energy: 100,
     effort: 50,
-    speedKmh: 11.5,
+    effortLoad: 0,
+    energyDeltaPerSec: 0,
+    effortZone: 'endurance',
+    speedKmh: 0,
     currentTerrain: race.dominantTerrains[0] ?? 'route',
     laneTerrains: [
       race.dominantTerrains[0] ?? 'route',
@@ -110,6 +116,7 @@ export function RaceView({
     ],
     currentLane: 1,
     laneX: 0,
+    steerCursor: 0,
     slope: 0,
     gradePct: 0,
     altitudeM: race.baseAltitudeM,
@@ -118,6 +125,7 @@ export function RaceView({
     inMud: false,
     overRiver: false,
     isWalking: false,
+    animState: 'idle',
     boostTimer: 0,
     activeBoostKind: null,
     hydrationTimer: 0,
@@ -133,6 +141,11 @@ export function RaceView({
     descentRisk: 0,
     isBraking: false,
     isPowerHiking: false,
+    racePhase: 'countdown',
+    countdownSecondsLeft: COUNTDOWN_DURATION_SEC,
+    countdownDisplay: 5,
+    goBannerOpacity: 0,
+    startGridRank: initialGridRank,
   });
 
   // Delayed trailing energy ghost bar value
@@ -344,15 +357,47 @@ export function RaceView({
                   ? 'Marche (récup.)'
                   : hud.isWalking
                     ? 'Marche lente'
-                    : hud.effort >= 80
-                      ? 'Sprint'
-                      : 'Endurance';
+                    : hud.effortZone === 'recovery'
+                      ? 'Footing (récup.)'
+                      : hud.effortZone === 'red'
+                        ? hud.effort >= 80
+                          ? 'Sprint · Zone rouge'
+                          : 'Zone rouge'
+                        : 'Endurance';
 
+  const isCountdown = hud.racePhase === 'countdown';
   const controlsDisabled = paused || Boolean(finishedOutcome);
+  const steerAndGearDisabled = controlsDisabled || isCountdown;
   const showAlertBanner =
-    hud.slippedFlash > 0 ||
-    hud.animState === 'stumble' ||
-    (hud.energy <= 0 && hud.boostTimer <= 0);
+    !isCountdown &&
+    (hud.slippedFlash > 0 ||
+      hud.animState === 'stumble' ||
+      (hud.energy <= 0 && hud.boostTimer <= 0));
+
+  const formatChrono = (sec: number) => {
+    const safe = Math.max(0, Math.floor(sec));
+    const m = Math.floor(safe / 60);
+    const s = safe % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  };
+
+  const countdownColorClass =
+    hud.countdownDisplay === 'GO'
+      ? 'text-[#34d399]'
+      : hud.countdownDisplay === 2 || hud.countdownDisplay === 1
+        ? 'text-[#ff3b30]'
+        : hud.countdownDisplay === 4 || hud.countdownDisplay === 3
+          ? 'text-[#ff9500]'
+          : 'text-white';
+
+  const countdownGlowStyle =
+    hud.countdownDisplay === 'GO'
+      ? '0 6px 32px rgba(16, 185, 129, 0.72), 0 2px 8px rgba(0, 0, 0, 0.85)'
+      : hud.countdownDisplay === 2 || hud.countdownDisplay === 1
+        ? '0 6px 30px rgba(255, 59, 48, 0.75), 0 2px 8px rgba(0, 0, 0, 0.85)'
+        : hud.countdownDisplay === 4 || hud.countdownDisplay === 3
+          ? '0 6px 28px rgba(255, 149, 0, 0.68), 0 2px 8px rgba(0, 0, 0, 0.85)'
+          : '0 6px 28px rgba(255, 255, 255, 0.5), 0 2px 8px rgba(0, 0, 0, 0.85)';
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-[#182026] select-none">
@@ -368,14 +413,14 @@ export function RaceView({
         className="pointer-events-none fixed inset-x-0 bottom-0 top-[76px] z-10 grid grid-cols-2 landscape-short:top-[58px]"
         data-testid="touch-gesture-layer"
       >
-        {/* Left Thumb: Harmonized Horizontal Steering Pill + Enlarged Relative Touch Zone */}
+        {/* Left Thumb: Harmonized Horizontal Steering Pill + Enlarged Relative Analog Touch Zone */}
         <TouchSteeringPad
-          laneX={hud.laneX}
-          disabled={controlsDisabled}
-          onRelativeDelta={(deltaLaneX) => engineRef.current?.nudgeRelativeLateral(deltaLaneX)}
+          steerAxis={hud.steerCursor}
+          disabled={steerAndGearDisabled}
+          onSteerAxisChange={(axis) => engineRef.current?.setAnalogSteer(axis)}
         />
 
-        {/* Right Thumb: Vertical Effort / Pace / Braking Touch Zone + Translucent Gauge */}
+        {/* Right Thumb: Vertical Effort / Pace / Braking Touch Zone + Translucent Gauge (active during countdown to pre-set start pace) */}
         <VerticalPaceGauge
           effort={hud.effort}
           paceLabel={paceLabel}
@@ -394,11 +439,54 @@ export function RaceView({
         gelLeft={hud.gelLeft}
         boostTimer={hud.boostTimer}
         activeBoostKind={hud.activeBoostKind}
-        disabled={controlsDisabled}
+        disabled={steerAndGearDisabled}
         onUseHydration={() => engineRef.current?.useHydration()}
         onUsePowder={() => engineRef.current?.usePowder()}
         onUseGel={() => engineRef.current?.useGel()}
       />
+
+      {/* STARTING CORRAL 5-SECOND COUNTDOWN OVERLAY (Positioned cleanly below the DÉPART wooden arch in a dark semi-transparent cartouche) */}
+      {!paused && !finishedOutcome && hud.countdownDisplay !== null && (
+        <div
+          data-testid="race-countdown-overlay"
+          className="pointer-events-none fixed inset-x-0 bottom-[134px] z-20 flex justify-center px-4 sm:bottom-[118px] landscape-short:bottom-[20px]"
+          style={{
+            opacity: hud.countdownDisplay === 'GO' ? hud.goBannerOpacity : 1,
+            transition: 'opacity 140ms ease-out',
+          }}
+        >
+          <div className="flex flex-col items-center gap-1 rounded-2xl border border-white/18 bg-[#0f1419]/80 px-5 py-2.5 text-center shadow-[0_10px_28px_rgba(0,0,0,0.55)] landscape-short:flex-row landscape-short:gap-3.5 landscape-short:px-4 landscape-short:py-2 landscape-short:text-left">
+            <div
+              key={String(hud.countdownDisplay)}
+              data-testid="race-countdown-value"
+              className={`font-display font-black leading-none tracking-tight ${countdownColorClass} ${
+                hud.countdownDisplay === 'GO'
+                  ? 'text-5xl sm:text-6xl landscape-short:text-4xl'
+                  : 'text-6xl sm:text-7xl landscape-short:text-5xl'
+              }`}
+              style={{
+                textShadow: countdownGlowStyle,
+                transform: hud.countdownDisplay === 'GO' ? 'scale(1.06)' : 'scale(1)',
+              }}
+            >
+              {hud.countdownDisplay === 'GO' ? 'GO !' : hud.countdownDisplay}
+            </div>
+            {isCountdown && (
+              <div className="flex flex-col items-center gap-0.5 landscape-short:items-start">
+                <span
+                  data-testid="race-corral-badge"
+                  className="text-xs font-extrabold uppercase tracking-[0.16em] text-white sm:text-sm landscape-short:text-[11px]"
+                >
+                  SAS de départ · Place {hud.startGridRank}/{hud.totalParticipants}
+                </span>
+                <span className="text-[11px] font-medium text-white/75 sm:text-xs landscape-short:text-[10px]">
+                  Règle ton allure à droite avant le départ
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* COMPACT SAFE-AREA TOP HUD BAR (Zero backdrop-blur over WebGL, keeps bottom 100% open) */}
       <div className="pointer-events-none fixed inset-x-0 top-0 z-20 pt-safe pl-safe pr-safe px-2 sm:px-3">
@@ -406,18 +494,32 @@ export function RaceView({
           data-testid="race-top-hud"
           className="pointer-events-auto mx-auto flex max-w-4xl items-center justify-between gap-2 rounded-2xl border border-white/15 bg-[#11171a]/84 px-2.5 py-1.5 text-white shadow-lg sm:gap-3 sm:px-3.5 sm:py-2 landscape-short:max-w-6xl landscape-short:rounded-xl landscape-short:py-1"
         >
-          {/* Left cluster: Rank + Distance + D+ */}
+          {/* Left cluster: Rank + Distance + Chrono + D+ */}
           <div className="flex shrink-0 items-center gap-2 sm:gap-2.5">
-            <span className="font-mono-num text-lg font-extrabold leading-none sm:text-2xl landscape-short:text-lg">
+            <span
+              data-testid="hud-rank"
+              className="font-mono-num text-lg font-extrabold leading-none sm:text-2xl landscape-short:text-lg"
+            >
               {hud.position}
               <span className="text-[10px] font-semibold text-white/65 sm:text-xs">
                 /{hud.totalParticipants}
               </span>
             </span>
             <div className="flex flex-col leading-tight">
-              <span className="font-mono-num text-[11px] font-bold text-white whitespace-nowrap sm:text-xs">
-                {hud.distanceKm.toFixed(1)}/{hud.totalDistanceKm} km
-              </span>
+              <div className="flex items-center gap-1.5 whitespace-nowrap">
+                <span
+                  data-testid="hud-distance"
+                  className="font-mono-num text-[11px] font-bold text-white sm:text-xs"
+                >
+                  {hud.distanceKm.toFixed(1)}/{hud.totalDistanceKm} km
+                </span>
+                <span
+                  data-testid="hud-chrono"
+                  className="font-mono-num text-[10px] font-bold text-emerald-300/95 sm:text-[11px]"
+                >
+                  {formatChrono(hud.elapsedSeconds)}
+                </span>
+              </div>
               <span
                 data-testid="hud-dplus-progress"
                 className="font-mono-num text-[10px] font-semibold text-orange-200/95 whitespace-nowrap"
@@ -464,44 +566,108 @@ export function RaceView({
               </span>
             </div>
 
-            {/* Compact Endurance Bar */}
-            <div className="flex items-center gap-1.5" aria-label={`Endurance ${hud.energy}%`}>
-              <span
-                className={`shrink-0 text-[9px] font-bold tracking-wider ${
-                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white/70'
-                }`}
-              >
-                NRJ
-              </span>
-              <div
-                className={`relative h-2 flex-1 overflow-hidden rounded-full bg-white/15 ${
-                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'ring-1 ring-red-500/80' : ''
-                }`}
-              >
+            {/* Compact Endurance Bar with physiological effort-zone color & ▲ / ▼ indicator */}
+            {(() => {
+              const isExhaustedBar = hud.energy <= 0 && hud.boostTimer <= 0;
+              const activeZone = isCountdown || hud.racePhase !== 'running' ? 'endurance' : hud.effortZone;
+              const isDeepRed =
+                activeZone === 'red' && (hud.energyDeltaPerSec <= -2.2 || hud.energy < 22);
+              const barFillClass = isExhaustedBar
+                ? 'bg-red-500'
+                : activeZone === 'recovery'
+                  ? 'bg-[#2ecc71]'
+                  : activeZone === 'red'
+                    ? isDeepRed
+                      ? 'bg-gradient-to-r from-orange-500 to-red-500'
+                      : 'bg-gradient-to-r from-amber-400 to-orange-500'
+                    : 'bg-gradient-to-r from-sky-400 to-sky-100';
+              const zoneAriaLabel =
+                activeZone === 'recovery'
+                  ? 'Récupération'
+                  : activeZone === 'red'
+                    ? 'Zone rouge'
+                    : 'Équilibre';
+              const showZoneTrend = !isCountdown && hud.racePhase === 'running';
+              return (
                 <div
-                  className="absolute inset-y-0 left-0 bg-[#f4a261]/70 transition-[width] duration-300"
-                  style={{ width: `${Math.max(hud.energy, energyGhostRef.current)}%` }}
-                />
-                <div
-                  className={`absolute inset-y-0 left-0 transition-[width] duration-75 ${
-                    hud.energy < 22
-                      ? 'bg-red-500'
-                      : hud.hydrationTimer > 0
-                        ? 'bg-sky-400'
-                        : 'bg-[#2ea06e]'
-                  }`}
-                  style={{ width: `${hud.energy}%` }}
-                />
-              </div>
-              <span
-                data-testid="hud-energy-pct"
-                className={`font-mono-num w-8 text-right text-[10px] font-bold ${
-                  hud.energy <= 0 && hud.boostTimer <= 0 ? 'text-red-400' : 'text-white'
-                }`}
-              >
-                {hud.energy}%
-              </span>
-            </div>
+                  data-testid="hud-energy-bar"
+                  data-effort-zone={activeZone}
+                  className="flex items-center gap-1.5"
+                  aria-label={`Endurance ${hud.energy}% — ${zoneAriaLabel}`}
+                >
+                  <span
+                    className={`shrink-0 text-[9px] font-bold tracking-wider transition-colors duration-200 ${
+                      isExhaustedBar || isDeepRed
+                        ? 'text-red-400'
+                        : activeZone === 'recovery'
+                          ? 'text-emerald-300'
+                          : activeZone === 'red'
+                            ? 'text-orange-300'
+                            : 'text-sky-200/80'
+                    }`}
+                  >
+                    NRJ
+                  </span>
+                  <div
+                    className={`relative h-2 flex-1 overflow-hidden rounded-full bg-white/15 ${
+                      isExhaustedBar
+                        ? 'ring-1 ring-red-500/80'
+                        : activeZone === 'recovery' && showZoneTrend
+                          ? 'ring-1 ring-emerald-400/45'
+                          : activeZone === 'red' && showZoneTrend
+                            ? 'ring-1 ring-orange-400/40'
+                            : ''
+                    }`}
+                  >
+                    <div
+                      className="absolute inset-y-0 left-0 bg-[#f4a261]/60 transition-[width] duration-300"
+                      style={{ width: `${Math.max(hud.energy, energyGhostRef.current)}%` }}
+                    />
+                    <div
+                      data-testid="hud-energy-fill"
+                      className={`absolute inset-y-0 left-0 transition-[width,background-color] duration-150 ${barFillClass}`}
+                      style={{ width: `${hud.energy}%` }}
+                    />
+                  </div>
+                  <span className="inline-flex shrink-0 items-center justify-end gap-0.5">
+                    {showZoneTrend && activeZone === 'recovery' && (
+                      <span
+                        data-testid="hud-effort-zone-arrow"
+                        aria-hidden="true"
+                        className="text-[9px] font-black leading-none text-emerald-400"
+                      >
+                        ▲
+                      </span>
+                    )}
+                    {showZoneTrend && activeZone === 'red' && (
+                      <span
+                        data-testid="hud-effort-zone-arrow"
+                        aria-hidden="true"
+                        className={`text-[9px] font-black leading-none ${
+                          isDeepRed ? 'text-red-400' : 'text-orange-400'
+                        }`}
+                      >
+                        ▼
+                      </span>
+                    )}
+                    <span
+                      data-testid="hud-energy-pct"
+                      className={`font-mono-num w-8 text-right text-[10px] font-bold transition-colors duration-200 ${
+                        isExhaustedBar || isDeepRed
+                          ? 'text-red-400'
+                          : activeZone === 'recovery'
+                            ? 'text-emerald-300'
+                            : activeZone === 'red'
+                              ? 'text-orange-200'
+                              : 'text-sky-50'
+                      }`}
+                    >
+                      {hud.energy}%
+                    </span>
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
           {/* Right cluster: Utility buttons (Gender, Camera, Mute, Pause) */}

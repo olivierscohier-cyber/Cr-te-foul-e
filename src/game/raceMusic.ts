@@ -19,7 +19,13 @@ export type LeadTimbre =
   | 'alpine_strings'
   | 'canyon_guitar'
   | 'tropical_marimba'
-  | 'epic_brass';
+  | 'epic_brass'
+  | 'vertical_pulse'
+  | 'rockies_banjo'
+  | 'appalachian_fiddle'
+  | 'sahara_oud'
+  | 'aosta_cello'
+  | 'pyrenean_pipe';
 
 export interface RaceMusicTrack {
   raceId: string;
@@ -483,6 +489,174 @@ export const RACE_MUSIC_TRACKS: Record<string, RaceMusicTrack> = {
     delaySeconds: 0.32,
     swing: 0.0,
   },
+  kilometre_vertical_5k: {
+    raceId: 'kilometre_vertical_5k',
+    title: 'Souffle Vertical',
+    mood: 'Impulsion rythmique ascendante face à la pente',
+    bpm: 142,
+    rootMidi: 50, // D3
+    scale: DORIAN,
+    chords: [
+      [0, 2, 4],
+      [3, 5, 7],
+      [4, 6, 8],
+      [6, 8, 10],
+    ],
+    melody: [
+      7, 9, 11, null, 12, 14, 11, null,
+      14, 16, 14, 12, 11, null, 9, null,
+      11, 12, 14, null, 16, 18, 16, 14,
+      18, null, 16, 14, 12, 11, 9, null,
+    ],
+    bass: [0, 0, 4, 0, 0, 4, 5, 4, 0, 0, 4, 0, 5, 4, 2, 0],
+    kickSteps: [0, 2, 4, 6, 8, 10, 12, 14],
+    snareSteps: [4, 12, 15],
+    hatSteps: [1, 3, 5, 7, 9, 11, 13, 15],
+    leadTimbre: 'vertical_pulse',
+    padFilterHz: 1620,
+    delaySeconds: 0.21,
+    swing: 0.0,
+  },
+  hardrock_100_161k: {
+    raceId: 'hardrock_100_161k',
+    title: 'Crêtes de San Juan',
+    mood: 'Folk des Rocheuses & corde pincée d’altitude',
+    bpm: 126,
+    rootMidi: 55, // G3
+    scale: MIXOLYDIAN,
+    chords: [
+      [0, 2, 4],
+      [6, 8, 10],
+      [3, 5, 7],
+      [0, 2, 4],
+    ],
+    melody: [
+      7, 9, 11, 9, 14, null, 11, 9,
+      13, 11, 9, null, 7, 9, 11, null,
+      10, 12, 14, 12, 16, null, 14, 12,
+      11, 9, 7, 9, 11, null, 7, null,
+    ],
+    bass: [0, null, 4, null, 0, 2, 4, null, 0, null, 4, 2, 0, null, 4, 0],
+    kickSteps: [0, 3, 6, 8, 11, 14],
+    snareSteps: [4, 12],
+    hatSteps: [0, 2, 4, 6, 8, 10, 12, 14],
+    leadTimbre: 'rockies_banjo',
+    padFilterHz: 1380,
+    delaySeconds: 0.24,
+    swing: 0.06,
+  },
+  barkley_160k: {
+    raceId: 'barkley_160k',
+    title: 'Brume de Frozen Head',
+    mood: 'Violon sombre des Appalaches & tension mystérieuse',
+    bpm: 114,
+    rootMidi: 52, // E3
+    scale: NATURAL_MINOR,
+    chords: [
+      [0, 2, 4],
+      [5, 7, 9],
+      [3, 5, 7],
+      [4, 6, 8],
+    ],
+    melody: [
+      7, null, 8, 7, 5, null, 7, null,
+      11, 10, 8, null, 7, null, 5, 4,
+      7, null, 10, 11, 12, null, 10, 8,
+      7, 5, 4, null, 7, null, null, null,
+    ],
+    bass: [0, null, null, 2, 0, null, 4, null, 0, null, 3, null, 4, 2, 0, null],
+    kickSteps: [0, 6, 8, 13],
+    snareSteps: [4, 12],
+    hatSteps: [2, 6, 10, 14],
+    leadTimbre: 'appalachian_fiddle',
+    padFilterHz: 980,
+    delaySeconds: 0.36,
+    swing: 0.04,
+  },
+  marathon_des_sables_250k: {
+    raceId: 'marathon_des_sables_250k',
+    title: 'Mirage du Sahara',
+    mood: 'Oud du désert & percussions nomades du Maroc',
+    bpm: 118,
+    rootMidi: 50, // D3
+    scale: PHRYGIAN_DOM,
+    chords: [
+      [0, 2, 4],
+      [1, 3, 5],
+      [0, 2, 4],
+      [6, 8, 10],
+    ],
+    melody: [
+      7, 8, 9, null, 11, 9, 8, 7,
+      8, 9, 11, 12, 11, null, 9, 8,
+      14, null, 12, 11, 9, 8, 9, 11,
+      9, 8, 7, null, 8, 7, 4, null,
+    ],
+    bass: [0, null, 0, 4, 0, null, 1, null, 0, null, 4, 0, 6, null, 4, 0],
+    kickSteps: [0, 3, 6, 8, 10, 14],
+    snareSteps: [2, 4, 11, 12, 15],
+    hatSteps: [0, 1, 4, 5, 8, 9, 12, 13],
+    leadTimbre: 'sahara_oud',
+    padFilterHz: 1260,
+    delaySeconds: 0.29,
+    swing: 0.05,
+  },
+  tor_des_geants_330k: {
+    raceId: 'tor_des_geants_330k',
+    title: 'Hymne des Géants',
+    mood: 'Violoncelle alpin majestueux du Val d’Aoste',
+    bpm: 110,
+    rootMidi: 48, // C3
+    scale: DORIAN,
+    chords: [
+      [0, 2, 4],
+      [5, 7, 9],
+      [3, 5, 7],
+      [4, 6, 8],
+    ],
+    melody: [
+      7, null, null, 9, 11, null, 14, null,
+      12, null, 11, 9, 7, null, null, null,
+      11, null, 14, null, 16, null, 14, 12,
+      14, null, 11, 9, 11, null, 7, null,
+    ],
+    bass: [0, null, 0, null, 4, null, 2, null, 0, null, 4, null, 5, null, 4, null],
+    kickSteps: [0, 4, 8, 12, 14],
+    snareSteps: [4, 12],
+    hatSteps: [0, 2, 6, 8, 10, 14],
+    leadTimbre: 'aosta_cello',
+    padFilterHz: 1320,
+    delaySeconds: 0.35,
+    swing: 0.0,
+  },
+  transpyrenee_866k: {
+    raceId: 'transpyrenee_866k',
+    title: 'Traversée des Crêtes',
+    mood: 'Chalemie pyrénéenne héroïque de mer à mer',
+    bpm: 130,
+    rootMidi: 57, // A3
+    scale: LYDIAN,
+    chords: [
+      [0, 2, 4],
+      [1, 3, 5],
+      [4, 6, 8],
+      [0, 2, 4],
+    ],
+    melody: [
+      7, null, 9, 11, 14, null, 13, 11,
+      14, 16, 14, null, 11, 9, 11, null,
+      16, null, 18, 16, 14, 13, 11, 14,
+      16, null, 14, 11, 9, null, 7, null,
+    ],
+    bass: [0, 0, 4, null, 0, 4, 5, null, 0, 0, 4, 2, 0, 4, 7, 4],
+    kickSteps: [0, 4, 7, 8, 12, 15],
+    snareSteps: [4, 12],
+    hatSteps: [0, 2, 4, 6, 8, 10, 12, 14],
+    leadTimbre: 'pyrenean_pipe',
+    padFilterHz: 1560,
+    delaySeconds: 0.27,
+    swing: 0.02,
+  },
 };
 
 export function getTrackForRace(raceId: string): RaceMusicTrack {
@@ -827,13 +1001,41 @@ export class RaceMusicPlayer {
         break;
       case 'night_synth':
       case 'synth_arp':
+      case 'vertical_pulse':
         osc.type = 'sawtooth';
-        osc2.type = 'square';
-        osc2.detune.setValueAtTime(7, time);
-        cutoff = 2200 + this.intensity * 1100;
-        attack = 0.008;
-        peak = 0.11;
-        releaseDur = Math.min(dur, 0.26);
+        osc2.type = track.leadTimbre === 'vertical_pulse' ? 'triangle' : 'square';
+        osc2.detune.setValueAtTime(track.leadTimbre === 'vertical_pulse' ? 5 : 7, time);
+        cutoff = (track.leadTimbre === 'vertical_pulse' ? 2600 : 2200) + this.intensity * 1100;
+        attack = 0.006;
+        peak = track.leadTimbre === 'vertical_pulse' ? 0.14 : 0.11;
+        releaseDur = Math.min(dur, 0.24);
+        break;
+      case 'rockies_banjo':
+      case 'sahara_oud':
+        osc.type = 'triangle';
+        osc2.type = 'sawtooth';
+        osc2.frequency.setValueAtTime(freq * (track.leadTimbre === 'sahara_oud' ? 1.5 : 2), time);
+        cutoff = track.leadTimbre === 'sahara_oud' ? 2300 : 3200;
+        attack = 0.004;
+        peak = 0.16;
+        releaseDur = Math.min(dur, track.leadTimbre === 'sahara_oud' ? 0.42 : 0.26);
+        break;
+      case 'appalachian_fiddle':
+      case 'aosta_cello':
+        osc.type = 'sawtooth';
+        osc2.type = 'triangle';
+        osc2.detune.setValueAtTime(track.leadTimbre === 'aosta_cello' ? -4 : 6, time);
+        cutoff = track.leadTimbre === 'aosta_cello' ? 1450 : 2150;
+        attack = track.leadTimbre === 'aosta_cello' ? 0.055 : 0.032;
+        peak = 0.14;
+        break;
+      case 'pyrenean_pipe':
+        osc.type = 'square';
+        osc2.type = 'sine';
+        osc2.detune.setValueAtTime(4, time);
+        cutoff = 2500;
+        attack = 0.022;
+        peak = 0.12;
         break;
       case 'warm_keys':
       case 'alpine_strings':
@@ -852,7 +1054,9 @@ export class RaceMusicPlayer {
       track.leadTimbre !== 'crystal_bell' &&
       track.leadTimbre !== 'marimba_mallet' &&
       track.leadTimbre !== 'tropical_marimba' &&
-      track.leadTimbre !== 'celtic_harp'
+      track.leadTimbre !== 'celtic_harp' &&
+      track.leadTimbre !== 'rockies_banjo' &&
+      track.leadTimbre !== 'sahara_oud'
     ) {
       osc2.frequency.setValueAtTime(freq, time);
     }

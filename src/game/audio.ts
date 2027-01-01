@@ -616,6 +616,83 @@ class SoundEngine {
       osc.stop(now + i * 0.08 + 0.6);
     });
   }
+
+  /**
+   * Crisp race countdown beep played at 5, 4, 3, 2, 1 seconds before GO!
+   * Pitch and urgency rise cleanly as the start approaches.
+   */
+  playCountdownBeep(secondsLeft: number) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const isUrgent = secondsLeft <= 2;
+    const freq = isUrgent ? 660 : secondsLeft <= 3 ? 587 : 523;
+    const dur = isUrgent ? 0.19 : 0.15;
+
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = isUrgent ? 'triangle' : 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.0005, now);
+    gain.gain.linearRampToValueAtTime(isUrgent ? 0.13 : 0.095, now + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + dur + 0.02);
+  }
+
+  /**
+   * Race start GO! signal: crisp starter-pistol noise crack + low punch + bright high-pitched GO horn.
+   */
+  playStartPistol() {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+
+    // 1. Sharp starter pistol burst (bandpassed white noise + punchy low thump)
+    if (this.whiteNoiseBuf) {
+      const noiseSrc = ctx.createBufferSource();
+      noiseSrc.buffer = this.whiteNoiseBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1650, now);
+      bp.Q.setValueAtTime(0.75, now);
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.26, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+      noiseSrc.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(ctx.destination);
+      noiseSrc.start(now, 0, 0.26);
+    }
+
+    const thump = ctx.createOscillator();
+    const tGain = ctx.createGain();
+    thump.type = 'triangle';
+    thump.frequency.setValueAtTime(180, now);
+    thump.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+    tGain.gain.setValueAtTime(0.18, now);
+    tGain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+    thump.connect(tGain);
+    tGain.connect(ctx.destination);
+    thump.start(now);
+    thump.stop(now + 0.18);
+
+    // 2. Bright high-pitched start signal (1046 Hz C6) cutting cleanly over the crowd
+    const horn = ctx.createOscillator();
+    const hGain = ctx.createGain();
+    horn.type = 'triangle';
+    horn.frequency.setValueAtTime(1046, now + 0.015);
+    horn.frequency.exponentialRampToValueAtTime(1174, now + 0.09);
+    hGain.gain.setValueAtTime(0.001, now + 0.015);
+    hGain.gain.linearRampToValueAtTime(0.15, now + 0.035);
+    hGain.gain.exponentialRampToValueAtTime(0.0008, now + 0.42);
+    horn.connect(hGain);
+    hGain.connect(ctx.destination);
+    horn.start(now + 0.015);
+    horn.stop(now + 0.45);
+  }
 }
 
 export const soundEngine = new SoundEngine();

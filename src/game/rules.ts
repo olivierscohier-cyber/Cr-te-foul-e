@@ -12,6 +12,7 @@ import {
 import type {
   CharacterData,
   DailyRewardGrant,
+  EffortZone,
   EquipmentItem,
   InventoryState,
   MentalStats,
@@ -276,13 +277,275 @@ export function upgradeStat(
   };
 }
 
+export const START_GRID_ROW_SPACING_M = 1.2;
+export const START_GRID_FIRST_ROW_OFFSET_M = 1.2;
+export const START_GRID_COLS_PER_ROW = 3;
+export const START_GRID_JITTER_M = 0.35;
+export const COUNTDOWN_DURATION_SEC = 5;
+
+function seededUnitHash(seed: number): number {
+  const s = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+  return s - Math.floor(s);
+}
+
+/**
+ * Resolves the player's starting corral (SAS) rank from their previous race finish (`lastRaceRank`).
+ * - First race ever (`lastRaceRank === null`): starts at the back of the pack (`totalParticipants`).
+ * - Previous 1st place (`lastRaceRank === 1`): pole position in row 1 right behind the start line.
+ * - Any other rank: clamped cleanly to `[1, totalParticipants]`.
+ */
 export function computeStartPosition(
-  lastRacePosition: number | null,
+  lastRaceRank: number | null,
   totalParticipants: number,
 ): number {
-  // First race starts on the front row (position 1 / row 1)
-  if (lastRacePosition === null || lastRacePosition <= 1) return 1;
-  return Math.max(1, Math.min(totalParticipants, Math.round(lastRacePosition)));
+  const safeTotal = Math.max(1, Math.round(totalParticipants));
+  if (lastRaceRank === null || !Number.isFinite(lastRaceRank)) {
+    return safeTotal;
+  }
+  return Math.max(1, Math.min(safeTotal, Math.round(lastRaceRank)));
+}
+
+export interface StartGridSlot {
+  rank: number; // 1..totalParticipants
+  row: number; // 0 = front row right behind start arch
+  col: number; // 0..2 within row
+  laneX: number; // normalized lateral trail coordinate spread organically across [-0.82, +0.82]
+  distanceBehindStartM: number; // exact meters behind the start line (strictly ordered with organic ±0.35m stagger)
+  idleYawOffsetRad: number; // subtle natural torso/gaze angle while waiting on the line (rad)
+}
+
+/**
+ * Places every participant (ranks 1..totalParticipants) into a natural, staggered quinconce trail
+ * peloton across the full usable width of the path, with ~±0.35 m organic variation on both X and Z
+ * around each logical row while strictly preserving SAS rank depth ordering (rank 1 at the very
+ * front behind the DÉPART line, rank N at the back).
+ */
+export function computeStartGridSlot(
+  rank1Based: number,
+  totalParticipants: number,
+  raceSeed = 1,
+): StartGridSlot {
+  const safeTotal = Math.max(1, Math.round(totalParticipants));
+  const rank = Math.max(1, Math.min(safeTotal, Math.round(rank1Based)));
+  const zeroIdx = rank - 1;
+  const row = Math.floor(zeroIdx / START_GRID_COLS_PER_ROW);
+  const col = zeroIdx % START_GRID_COLS_PER_ROW;
+
+  // Alternating quinconce lateral templates across the full usable trail width (~6.6m) so runners
+  // fill the gaps between the row ahead and NEVER line up in 3 rigid vertical columns.
+  const quinconceRows: readonly [number, number, number][] = [
+    [-0.02, -0.64, 0.62],
+    [-0.36, 0.30, -0.76],
+    [0.38, -0.26, 0.76],
+    [0.08, -0.58, 0.56],
+    [-0.44, 0.18, 0.72],
+    [0.24, -0.72, -0.18],
+  ];
+  const baseAnchorX = quinconceRows[row % quinconceRows.length][col];
+
+  // Organic lateral jitter (~±0.35 m over 3.30 m usable half-width ≈ ±0.106 norm units)
+  const hX = seededUnitHash(rank * 37.13 + raceSeed * 19.7 + row * 7.3) * 2 - 1;
+  const lateralJitterNorm = hX * (START_GRID_JITTER_M / 3.3);
+  const laneX = Math.max(-0.82, Math.min(0.82, baseAnchorX + lateralJitterNorm));
+
+  // Organic longitudinal jitter (~±0.35 m around row depth) partitioned cleanly by col so:
+  //  - Within each row: col 0 ∈ [-0.34, -0.14], col 1 ∈ [-0.08, +0.10], col 2 ∈ [+0.16, +0.35]
+  //  - Between rows: (row*1.2 + 0.35) < ((row+1)*1.2 - 0.34) by > 0.50m
+  // Thus EVERY runner has natural ±0.35m stagger while rank 1 < rank 2 < ... < rank N stays strictly monotonic!
+  const hZ = seededUnitHash(rank * 73.91 + raceSeed * 41.3 + col * 13.1);
+  let zOffsetM: number;
+  if (col === 0) {
+    zOffsetM = -0.34 + hZ * 0.20; // [-0.34, -0.14]
+  } else if (col === 1) {
+    zOffsetM = -0.08 + hZ * 0.18; // [-0.08, +0.10]
+  } else {
+    zOffsetM = 0.16 + hZ * 0.19; // [+0.16, +0.35]
+  }
+  const baseRowDepthM = START_GRID_FIRST_ROW_OFFSET_M + row * START_GRID_ROW_SPACING_M;
+  const distanceBehindStartM = Math.max(0.86, baseRowDepthM + zOffsetM);
+
+  // Subtle natural heading/torso offset (±11° for peloton runners, gentler near the front center)
+  const hYaw = seededUnitHash(rank * 113.7 + raceSeed * 29.1) * 2 - 1;
+  const yawAmp = rank === 1 ? 0.06 : 0.20;
+  const idleYawOffsetRad = hYaw * yawAmp;
+
+  return { rank, row, col, laneX, distanceBehindStartM, idleYawOffsetRad };
+}
+
+export interface PelotonNeighbor {
+  deltaMetersAhead: number; // positive = other runner is ahead, negative = behind
+  laneX: number; // -1..+1 normalized trail lateral coordinate
+  speedKmh: number;
+}
+
+export interface PelotonObstacleCue {
+  metersAhead: number; // > 0
+  laneX: number; // -1..+1
+  halfWidth: number; // normalized half-width
+}
+
+export interface BotPelotonSteeringInput {
+  laneX: number;
+  lateralVel: number;
+  speedKmh: number;
+  dt: number;
+  preferredLineX: number; // personal organic trail preference (-0.52..+0.52)
+  driftPhase: number; // smoothly advancing phase for organic wander
+  upcomingCurve: number; // >0 curves right (+laneX inside), <0 curves left (-laneX inside)
+  terrainAffinities: [number, number, number]; // left, center, right terrain stat scores
+  neighbors: PelotonNeighbor[];
+  obstacles: PelotonObstacleCue[];
+}
+
+export interface BotPelotonSteeringOutput {
+  nextLaneX: number;
+  nextLateralVel: number;
+  desiredLineX: number;
+}
+
+/**
+ * Computes continuous, organic lateral steering for an AI trail runner during the race:
+ * - Never locks onto 3 discrete rails; blends personal line preference, terrain affinity, and gentle wander.
+ * - Seeks the inside apex of curves proportionally to bend sharpness.
+ * - Applies smooth runner-to-runner avoidance/overtaking and loose mini-pack grouping.
+ * - Steers proactively around upcoming trail obstacles with damped lateral inertia.
+ */
+export function computeBotPelotonSteering(
+  input: BotPelotonSteeringInput,
+): BotPelotonSteeringOutput {
+  const {
+    laneX,
+    lateralVel,
+    speedKmh,
+    dt,
+    preferredLineX,
+    driftPhase,
+    upcomingCurve,
+    terrainAffinities,
+    neighbors,
+    obstacles,
+  } = input;
+
+  // 1. Continuous terrain-weighted preference across the trail width (not quantized to 3 rails)
+  const [leftAff, centerAff, rightAff] = terrainAffinities;
+  const maxAff = Math.max(leftAff, centerAff, rightAff, 1);
+  const terrainBiasX = ((rightAff - leftAff) / (maxAff * 1.45)) * 0.42;
+
+  // 2. Inside-of-curve apex seeking (runners naturally hug the inside of trail bends)
+  const apexBiasX = Math.max(-0.56, Math.min(0.56, upcomingCurve * 0.58));
+
+  // 3. Gentle organic trail wander + personal line preference
+  const wanderX = Math.sin(driftPhase) * 0.13 + Math.sin(driftPhase * 0.47 + 1.3) * 0.07;
+  let desiredLineX = preferredLineX * 0.48 + terrainBiasX + apexBiasX + wanderX;
+
+  // 4. Soft runner-to-runner spacing, smooth overtaking, and loose peloton clustering
+  let runnerAvoidPush = 0;
+  let packPull = 0;
+  let packCount = 0;
+  for (let i = 0; i < neighbors.length; i++) {
+    const n = neighbors[i];
+    if (n.deltaMetersAhead < -2.4 || n.deltaMetersAhead > 8.5) continue;
+    const dx = laneX - n.laneX;
+    const absDx = Math.abs(dx);
+
+    // Close-range soft personal-space & overtaking flow
+    if (n.deltaMetersAhead > -1.8 && n.deltaMetersAhead < 5.2 && absDx < 0.46) {
+      const longitudinalWeight =
+        n.deltaMetersAhead >= 0
+          ? 1 - n.deltaMetersAhead / 5.2
+          : Math.max(0, 1 + n.deltaMetersAhead / 1.8) * 0.55;
+      const proximity = (0.46 - absDx) / 0.46;
+      const overtakingBoost = n.deltaMetersAhead > 0 && speedKmh > n.speedKmh + 0.25 ? 1.45 : 1.0;
+
+      // Pick the side with more trail room if nearly aligned dead-center behind another runner
+      let pushDir: number;
+      if (absDx < 0.08) {
+        pushDir = n.laneX >= 0 ? -1 : 1;
+      } else {
+        pushDir = dx > 0 ? 1 : -1;
+      }
+      runnerAvoidPush += pushDir * proximity * longitudinalWeight * overtakingBoost * 0.62;
+    } else if (
+      n.deltaMetersAhead >= 2.8 &&
+      n.deltaMetersAhead <= 7.8 &&
+      absDx >= 0.46 &&
+      absDx <= 1.05 &&
+      Math.abs(n.speedKmh - speedKmh) < 2.2
+    ) {
+      // Subtle loose peloton grouping toward a similarly paced runner slightly ahead
+      packPull += (n.laneX - laneX) * 0.12;
+      packCount++;
+    }
+  }
+  if (packCount > 0) {
+    desiredLineX += Math.max(-0.14, Math.min(0.14, packPull / packCount));
+  }
+  desiredLineX += Math.max(-0.72, Math.min(0.72, runnerAvoidPush));
+
+  // 5. Proactive smooth obstacle dodging
+  let obstaclePush = 0;
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i];
+    if (obs.metersAhead <= 0.3 || obs.metersAhead > 14.5) continue;
+    const clearance = obs.halfWidth + 0.25;
+    const dx = laneX - obs.laneX;
+    if (Math.abs(dx) < clearance) {
+      const urgency = Math.min(1.4, 5.2 / Math.max(1.4, obs.metersAhead));
+      const dodgeDir =
+        Math.abs(dx) < 0.06
+          ? obs.laneX >= 0
+            ? -1
+            : 1
+          : dx > 0
+            ? 1
+            : -1;
+      obstaclePush += dodgeDir * (clearance - Math.abs(dx) + 0.28) * urgency * 1.1;
+    }
+  }
+  desiredLineX += Math.max(-0.85, Math.min(0.85, obstaclePush));
+  desiredLineX = Math.max(-0.84, Math.min(0.84, desiredLineX));
+
+  // 6. Smooth critically-damped lateral inertia (silky arcs, zero robotic snapping)
+  const safeDt = Math.max(0, Math.min(0.1, dt));
+  const stiffness = 6.2;
+  const damping = 4.6;
+  const accel = (desiredLineX - laneX) * stiffness - lateralVel * damping;
+  let nextLateralVel = lateralVel + accel * safeDt;
+  const maxLatSpeed = 1.18;
+  nextLateralVel = Math.max(-maxLatSpeed, Math.min(maxLatSpeed, nextLateralVel));
+
+  let nextLaneX = laneX + nextLateralVel * safeDt;
+  if (nextLaneX < -0.86) {
+    nextLaneX = -0.86;
+    if (nextLateralVel < 0) nextLateralVel *= -0.2;
+  } else if (nextLaneX > 0.86) {
+    nextLaneX = 0.86;
+    if (nextLateralVel > 0) nextLateralVel *= -0.2;
+  }
+
+  return { nextLaneX, nextLateralVel, desiredLineX };
+}
+
+/**
+ * Smooth 5-second camera approach dolly toward the runner's back during the COUNTDOWN phase.
+ * Starts wider & slightly elevated to frame the starting corral, peloton rows, and DÉPART arch,
+ * then glides smoothly to zero offset right as the countdown hits 0 (GO !).
+ */
+export function computeCountdownApproachOffset(countdownRemainingSec: number): {
+  extraBackDist: number;
+  extraHeight: number;
+  extraLookAheadM: number;
+  fovDelta: number;
+} {
+  const clamped = Math.max(0, Math.min(COUNTDOWN_DURATION_SEC, countdownRemainingSec));
+  const u = clamped / COUNTDOWN_DURATION_SEC; // 1 at 5s -> 0 at GO
+  const eased = u * u * (3 - 2 * u);
+  return {
+    extraBackDist: eased * 4.6,
+    extraHeight: eased * 1.45,
+    extraLookAheadM: eased * 6.5,
+    fovDelta: eased * 3.5,
+  };
 }
 
 export function calculateRaceRewards(
@@ -421,7 +684,103 @@ export function computeDownhillRisk(q: DownhillRiskQuery): DownhillRiskResult {
 }
 
 /**
- * Pure physics model for speed (km/h) and energy delta (per second).
+ * Computes physiological Grade-Adjusted Effort Intensity (`effortLoad`, in flat-equivalent km/h)
+ * from actual running/walking speed (`speedKmh`) and exact trail gradient (`slopePercent`):
+ *  - Positive slopes (+1% and up): sharply increase metabolic load (super-linear on steep walls).
+ *  - Gentle descents (-2% to -8%): reduce effort load smoothly (up to ~19% relief around -6%).
+ *  - Very steep descents (< -12%): add eccentric muscular braking effort proportional to steepness.
+ */
+export function computeEffortLoad(speedKmh: number, slopePercent: number): number {
+  const safeSpeed = Math.max(0, speedKmh);
+  if (safeSpeed === 0) return 0;
+
+  if (slopePercent > 0) {
+    const climbMult = 1 + slopePercent * 0.055 + Math.pow(slopePercent / 10, 2) * 0.19;
+    return safeSpeed * climbMult;
+  }
+
+  if (slopePercent < 0) {
+    const absDown = -slopePercent;
+    if (absDown <= 12) {
+      // Smooth downhill efficiency relief peaking around -6% (~19% reduction), neutral by -12%
+      const relief = Math.sin((absDown / 12) * Math.PI) * 0.19;
+      return safeSpeed * (1 - relief);
+    }
+    // Very steep technical descent (< -12%): eccentric quad braking cost rises steadily
+    const eccentricBraking = (absDown - 12) * 0.024;
+    return safeSpeed * (1 + eccentricBraking);
+  }
+
+  return safeSpeed;
+}
+
+/**
+ * Maps a net stamina rate (%/s) onto one of the 3 physiological HUD effort zones:
+ *  - 'recovery': actively regaining endurance (> +0.05 %/s)
+ *  - 'endurance': aerobic equilibrium / slow sustainable drain (-0.95 to +0.05 %/s)
+ *  - 'red': intense sprint or steep climb attack tapping reserves (< -0.95 %/s)
+ */
+export function classifyEffortZone(energyDeltaPerSec: number): EffortZone {
+  if (energyDeltaPerSec > 0.05) return 'recovery';
+  if (energyDeltaPerSec >= -0.95) return 'endurance';
+  return 'red';
+}
+
+/**
+ * Baseline physiological stamina curve (% per second on a 0..100% gauge) from `effortLoad`:
+ *  - Walking (< 7.5 eq. km/h): +1.8% to +2.45%/s (20-30s to recover half the gauge)
+ *  - Very slow jog (7.5 to 9.5 eq. km/h): +0.5% to +0.9%/s progressive micro-recovery
+ *  - Endurance equilibrium (10.0 to 12.5 eq. km/h): -0.3% to -0.6%/s slow sustainable loss
+ *  - Red zone (> 13.5 eq. km/h or steep climb attack): -1.5% to -3.5%/s (25-45s intense effort)
+ */
+export function computePhysiologicalStaminaRate(effortLoad: number): {
+  baseDeltaPerSec: number;
+  zone: EffortZone;
+} {
+  let baseDeltaPerSec: number;
+
+  if (effortLoad <= 5.0) {
+    baseDeltaPerSec = 2.45;
+  } else if (effortLoad <= 7.45) {
+    // Walking recovery band: +2.45%/s down to +1.80%/s
+    const t = (effortLoad - 5.0) / 2.45;
+    baseDeltaPerSec = 2.45 - t * 0.65;
+  } else if (effortLoad < 7.6) {
+    // Smooth walk-to-slow-jog transition
+    const t = (effortLoad - 7.45) / 0.15;
+    baseDeltaPerSec = 1.80 - t * 0.90;
+  } else if (effortLoad <= 9.5) {
+    // Very slow jog micro-recovery: +0.90%/s down to +0.50%/s
+    const t = (effortLoad - 7.6) / 1.9;
+    baseDeltaPerSec = 0.90 - t * 0.40;
+  } else if (effortLoad < 10.0) {
+    // Smooth aerobic crossover from +0.50%/s to -0.30%/s
+    const t = (effortLoad - 9.5) / 0.5;
+    baseDeltaPerSec = 0.50 - t * 0.80;
+  } else if (effortLoad <= 12.5) {
+    // Endurance equilibrium: -0.30%/s down to -0.60%/s
+    const t = (effortLoad - 10.0) / 2.5;
+    baseDeltaPerSec = -0.30 - t * 0.30;
+  } else if (effortLoad < 13.5) {
+    // Threshold transition into red zone: -0.60%/s to -1.50%/s
+    const t = (effortLoad - 12.5) / 1.0;
+    baseDeltaPerSec = -0.60 - t * 0.90;
+  } else {
+    // Red zone: -1.50%/s at 13.5 eq. km/h scaling smoothly to -3.50%/s at 20.0 eq. km/h
+    // (~28-45s intense effort before exhaustion; gentle tail on extreme walls preserves monotonicity)
+    const t = Math.min(1, (effortLoad - 13.5) / 6.5);
+    const tail = Math.min(0.18, Math.max(0, effortLoad - 20.0) * 0.025);
+    baseDeltaPerSec = -(1.50 + t * 2.00 + tail);
+  }
+
+  return {
+    baseDeltaPerSec,
+    zone: classifyEffortZone(baseDeltaPerSec),
+  };
+}
+
+/**
+ * Pure physics model for speed (km/h), physiological effort load, and energy delta (%/s).
  */
 export function computeRunnerDynamics(params: {
   character: CharacterData;
@@ -437,7 +796,9 @@ export function computeRunnerDynamics(params: {
   hydrationTimer: number;
 }): {
   speedKmh: number;
+  effortLoad: number;
   energyDeltaPerSec: number;
+  effortZone: EffortZone;
   isWalking: boolean;
   isPowerHiking: boolean;
   terrainEfficiency: number;
@@ -449,7 +810,6 @@ export function computeRunnerDynamics(params: {
     energy,
     terrain,
     slope,
-    raceDistanceKm,
     boostTimer,
     boostStrength,
     hydrationTimer,
@@ -463,15 +823,15 @@ export function computeRunnerDynamics(params: {
   const isWalkingEffort = clampedEffort <= 15;
   const isExhausted = energy <= 0.5 && boostTimer <= 0;
 
-  const endurant = character.physical.endurant / 20;
-  const resistant = character.physical.resistant / 20;
-  const recup = character.physical.recuperation / 20;
-  const concentre = character.mental.concentre / 20;
-  const content = character.mental.content / 20;
-  const impulsif = character.mental.impulsif / 20;
+  const endurant = (character.physical.endurant ?? 0) / 20;
+  const resistant = (character.physical.resistant ?? 0) / 20;
+  const recup = (character.physical.recuperation ?? 0) / 20;
+  const concentre = (character.mental.concentre ?? 0) / 20;
+  const content = (character.mental.content ?? 0) / 20;
+  const impulsif = (character.mental.impulsif ?? 0) / 20;
   const terrainPref = (character.terrains[terrain] ?? 0) / 20;
-  const climbSkill = character.terrains.montee / 20;
-  const descentSkill = character.terrains.descente / 20;
+  const climbSkill = (character.terrains.montee ?? 0) / 20;
+  const descentSkill = (character.terrains.descente ?? 0) / 20;
 
   const shoeBonus = shoes?.shoeBonus ?? 0;
   const watchEff = inventory.hasGpsWatch ? 0.18 : 0;
@@ -528,6 +888,11 @@ export function computeRunnerDynamics(params: {
   }
   baseSpeed *= slopeFactor;
 
+  // Unboosted, pre-exhaustion target speed drives physiological demand so:
+  //  - Taking a gel boost doesn't penalize stamina drain.
+  //  - Stubbornly holding high sprint effort while bonked at 0% energy never grants free recovery.
+  const physiologicalSpeedPreBonk = Math.max(2.8, Math.min(26.5, baseSpeed));
+
   // Active gel / powder boost
   if (boostTimer > 0) {
     baseSpeed *= 1 + boostStrength;
@@ -542,43 +907,41 @@ export function computeRunnerDynamics(params: {
     baseSpeed *= 0.42 + Math.pow(lowFrac, 0.8) * 0.58;
   }
 
-  // Energy drain vs recovery (shared identically by player and every AI competitor)
+  const finalSpeedKmh = Math.max(2.8, Math.min(26.5, baseSpeed));
+
+  // Physiological effort load (Grade Adjusted Pace in flat-equivalent km/h, modulated slightly by surface footing proficiency)
+  const speedForLoad =
+    isExhausted && !isWalkingEffort
+      ? Math.max(finalSpeedKmh, physiologicalSpeedPreBonk)
+      : boostTimer > 0
+        ? physiologicalSpeedPreBonk
+        : finalSpeedKmh;
+  const surfaceFootingFactor = 1.07 - terrainPref * 0.14; // 1.00 at neutral 10/20 skill
+  const effortLoad = computeEffortLoad(speedForLoad, gradePct) * surfaceFootingFactor;
+
+  // Physiological 3-zone stamina rate with subtle character stat & terrain modulation
+  const { baseDeltaPerSec } = computePhysiologicalStaminaRate(effortLoad);
   let energyDeltaPerSec: number;
-  if (isWalkingEffort) {
-    // Lowering effort to walk actively recovers energy (slightly tempered on extreme walls)
-    const wallRecoveryDrag = gradePct > 14 ? Math.max(0.55, 1 - (gradePct - 14) * 0.03) : 1.0;
-    const walkRecover = (6.2 + recup * 4.6 + content * 1.5) * wallRecoveryDrag;
-    const hydroBonus = hydrationTimer > 0 ? 4.4 + hydroRecup * 8.2 : 0;
-    energyDeltaPerSec = walkRecover + hydroBonus;
+
+  if (baseDeltaPerSec >= 0) {
+    const recupMod = 0.90 + recup * 0.24 + content * 0.08;
+    const terrainRecupMod = 0.92 + terrainPref * 0.14;
+    const hydroBonus = hydrationTimer > 0 ? 0.85 + hydroRecup * 1.45 : 0;
+    energyDeltaPerSec = baseDeltaPerSec * recupMod * terrainRecupMod + hydroBonus;
   } else {
-    // Balanced drain so steady 55-70% racing lasts a full race while steep walls & sprints tax endurance
-    const distanceFactor = raceDistanceKm >= 80 ? 0.42 : raceDistanceKm >= 25 ? 0.54 : 0.62;
-    const effortDrain = Math.pow(effortNorm, 1.85) * 9.2 * distanceFactor;
-
-    const enduranceDiscount = 1 - endurant * 0.24 - watchEff * 0.55 - headphoneFocus * 0.22;
-    const resistantLongPenalty =
-      raceDistanceKm >= 20 && effortNorm < 0.75 ? 1 + resistant * 0.14 : 1.0;
-
-    // Progressive uphill endurance burn: climbs above +12% burn markedly faster as gradient rises
-    const gNorm = gradePct / 15;
-    const wallBurnExtra = gradePct > 12 ? Math.pow((gradePct - 12) / 12, 1.35) * 0.48 : 0;
-    const slopeDrain =
-      gradePct > 0
-        ? 1 + gNorm * (0.44 - content * 0.14) + wallBurnExtra
-        : Math.max(0.68, 1 + gNorm * 0.26);
-    const terrainDrain = 1.24 - terrainPref * 0.48;
-
-    energyDeltaPerSec = -Math.max(
-      0.45,
-      effortDrain * Math.max(0.42, enduranceDiscount) * resistantLongPenalty * slopeDrain * terrainDrain,
+    const enduranceMod = Math.max(
+      0.78,
+      1.04 - endurant * 0.16 - watchEff * 0.18 - headphoneFocus * 0.10,
     );
+    const terrainDrainMod = 1.24 - terrainPref * 0.42;
+    energyDeltaPerSec = baseDeltaPerSec * enduranceMod * terrainDrainMod;
 
     if (hydrationTimer > 0) {
-      energyDeltaPerSec += 2.8 + hydroRecup * 5.8 + recup * 1.8;
+      energyDeltaPerSec += 0.75 + hydroRecup * 1.35 + recup * 0.35;
     }
   }
 
-  const finalSpeedKmh = Math.max(2.8, Math.min(26.5, baseSpeed));
+  const effortZone = classifyEffortZone(energyDeltaPerSec);
   const isPowerHiking =
     !isWalkingEffort &&
     !isExhausted &&
@@ -587,7 +950,9 @@ export function computeRunnerDynamics(params: {
 
   return {
     speedKmh: finalSpeedKmh,
+    effortLoad,
     energyDeltaPerSec,
+    effortZone,
     isWalking: isWalkingEffort || isExhausted || isPowerHiking,
     isPowerHiking,
     terrainEfficiency,
@@ -817,13 +1182,15 @@ export function buildRaceCourse(
 
   const dom = race.dominantTerrains;
   const altTerrains: TerrainType[] =
-    race.biome === 'village'
-      ? ['route', 'plaine', 'foret']
-      : race.biome === 'forest'
-        ? ['foret', 'roche', 'plaine', 'montee']
-        : race.biome === 'coastal'
-          ? ['roche', 'route', 'descente', 'montee']
-          : ['roche', 'neige', 'montee', 'descente', 'foret'];
+    race.biome === 'desert'
+      ? ['plaine', 'roche', 'montee', 'descente']
+      : race.biome === 'village'
+        ? ['route', 'plaine', 'foret']
+        : race.biome === 'forest'
+          ? ['foret', 'roche', 'plaine', 'montee']
+          : race.biome === 'coastal'
+            ? ['roche', 'route', 'descente', 'montee']
+            : ['roche', 'neige', 'montee', 'descente', 'foret'];
 
   let currentCurve = 0;
   let targetCurve = 0;
@@ -831,14 +1198,16 @@ export function buildRaceCourse(
   let sideLeftTerrain = altTerrains[0] ?? 'plaine';
   let sideRightTerrain = altTerrains[1] ?? 'foret';
 
-  // Place scenic river/creek crossings deterministically across valleys/low points
+  // Place scenic river/creek crossings deterministically across valleys/low points (none in arid desert)
   const riverIndices = new Set<number>();
   const riverCount =
-    race.biome === 'coastal' || race.biome === 'village'
-      ? 1
-      : race.distanceKm >= 45
-        ? 3
-        : 2;
+    race.biome === 'desert'
+      ? 0
+      : race.biome === 'coastal' || race.biome === 'village'
+        ? 1
+        : race.distanceKm >= 45
+          ? 3
+          : 2;
   for (let r = 0; r < riverCount; r++) {
     const idx = Math.floor(totalSegments * (0.18 + (r * 0.62) / Math.max(1, riverCount) + rand() * 0.08));
     riverIndices.add(Math.max(12, Math.min(totalSegments - 14, idx)));
@@ -882,6 +1251,7 @@ export function buildRaceCourse(
       !hasRiver &&
       !hasSnowPatch &&
       race.biome !== 'coastal' &&
+      race.biome !== 'desert' &&
       ((race.biome === 'forest' && (activeZoneTerrain === 'foret' || rand() < 0.18)) ||
         (race.biome === 'village' && sideLeftTerrain === 'foret' && rand() < 0.14) ||
         (race.biome === 'alpine' && altFrac < 0.35 && rand() < 0.1));
@@ -890,7 +1260,9 @@ export function buildRaceCourse(
     let propRight: RaceSegment['propRight'] = null;
     if (i % 2 === 0 && !hasRiver) {
       const r = rand();
-      if (race.biome === 'village') {
+      if (race.biome === 'desert') {
+        propLeft = r < 0.58 ? 'rock' : r < 0.82 ? 'sign' : 'spectator';
+      } else if (race.biome === 'village') {
         propLeft = r < 0.25 ? 'chalet' : r < 0.68 ? 'tree' : r < 0.85 ? 'spectator' : 'rock';
       } else if (race.biome === 'forest') {
         propLeft = r < 0.72 ? 'tree' : r < 0.88 ? 'rock' : r < 0.96 ? 'spectator' : 'sign';
@@ -904,7 +1276,9 @@ export function buildRaceCourse(
     }
     if ((i + 1) % 2 === 0 && !hasRiver) {
       const r = rand();
-      if (race.biome === 'village') {
+      if (race.biome === 'desert') {
+        propRight = r < 0.64 ? 'rock' : 'sign';
+      } else if (race.biome === 'village') {
         propRight = r < 0.22 ? 'chalet' : r < 0.65 ? 'tree' : r < 0.82 ? 'spectator' : 'sign';
       } else if (race.biome === 'forest') {
         propRight = r < 0.74 ? 'tree' : r < 0.9 ? 'rock' : 'sign';
@@ -1205,7 +1579,7 @@ export function generateHorizonMountains(
 
   const mountains: HorizonMountainSpec[] = [];
   const defaultStyle: HorizonMountainSpec['ridgeStyle'] =
-    biome === 'coastal'
+    biome === 'coastal' || biome === 'desert'
       ? 'coastal_cliff'
       : biome === 'alpine'
         ? 'alpine_peak'
@@ -1238,7 +1612,9 @@ export function generateHorizonMountains(
           height,
           rotationY: rand() * Math.PI * 2,
           hasSnowCap:
-            ridgeStyle === 'alpine_peak' && (biome === 'alpine' || (depthBand === 'far' && height > 102)),
+            biome !== 'desert' &&
+            ridgeStyle === 'alpine_peak' &&
+            (biome === 'alpine' || (depthBand === 'far' && height > 102)),
           depthBand,
           ridgeStyle,
         });
@@ -1270,11 +1646,11 @@ export function generateHorizonMountains(
         continue;
       }
 
-      // Mid-ground foothills / limestone massifs
-      const peakR = (biome === 'alpine' ? 62 : biome === 'coastal' ? 58 : 54) + rand() * 32;
+      // Mid-ground foothills / limestone massifs / Saharan djebel mesas
+      const peakR = (biome === 'alpine' ? 62 : biome === 'desert' ? 76 : biome === 'coastal' ? 58 : 54) + rand() * 32;
       const peakH =
-        (biome === 'alpine' ? 122 : biome === 'coastal' ? 92 : biome === 'forest' ? 86 : 74) + rand() * 48;
-      const lateralDist = peakR + minClearanceM + 38 + rand() * 88;
+        (biome === 'alpine' ? 122 : biome === 'desert' ? 58 : biome === 'coastal' ? 92 : biome === 'forest' ? 86 : 74) + rand() * 42;
+      const lateralDist = peakR + minClearanceM + (biome === 'desert' ? 75 : 38) + rand() * 88;
       const alongJitter = (rand() - 0.5) * 45;
       const mx = p.x + p.rx * (side * lateralDist) + p.tx * alongJitter;
       const mz = p.z + p.rz * (side * lateralDist) + p.tz * alongJitter;
@@ -1282,14 +1658,18 @@ export function generateHorizonMountains(
 
       // Far atmospheric horizon peaks behind the mid-ground ridge for deep alpine/valley parallax
       if (biome !== 'coastal' || side === 1) {
-        const farR = (biome === 'alpine' ? 96 : 84) + rand() * 44;
+        const farR = (biome === 'alpine' ? 96 : biome === 'desert' ? 105 : 84) + rand() * 44;
         const farH =
-          (biome === 'alpine' ? 185 : biome === 'coastal' ? 126 : biome === 'forest' ? 132 : 114) + rand() * 68;
+          (biome === 'alpine' ? 185 : biome === 'desert' ? 84 : biome === 'coastal' ? 126 : biome === 'forest' ? 132 : 114) + rand() * 58;
         const farDist = farR + minClearanceM + 175 + rand() * 145;
         const farX = p.x + p.rx * (side * farDist) + p.tx * ((rand() - 0.5) * 75);
         const farZ = p.z + p.rz * (side * farDist) + p.tz * ((rand() - 0.5) * 75);
         const farStyle: HorizonMountainSpec['ridgeStyle'] =
-          biome === 'coastal' ? 'coastal_cliff' : biome === 'forest' && rand() < 0.45 ? 'wooded_hill' : 'alpine_peak';
+          biome === 'coastal' || biome === 'desert'
+            ? 'coastal_cliff'
+            : biome === 'forest' && rand() < 0.45
+              ? 'wooded_hill'
+              : 'alpine_peak';
         tryAddMountain(farX, farZ, farR, farH, 'far', farStyle);
       }
     }
@@ -1299,16 +1679,22 @@ export function generateHorizonMountains(
   const finishHeading = Math.atan2(lastPt.tx, lastPt.tz);
   for (let k = -5; k <= 5; k++) {
     const isFar = Math.abs(k) % 2 === 1;
-    const peakR = (biome === 'alpine' ? (isFar ? 96 : 68) : isFar ? 84 : 58) + rand() * 34;
+    const peakR = (biome === 'alpine' ? (isFar ? 96 : 68) : biome === 'desert' ? (isFar ? 104 : 74) : isFar ? 84 : 58) + rand() * 34;
     const peakH =
-      (biome === 'alpine' ? (isFar ? 195 : 138) : biome === 'coastal' ? (isFar ? 115 : 86) : isFar ? 136 : 96) +
-      rand() * 58;
+      (biome === 'alpine'
+        ? isFar ? 195 : 138
+        : biome === 'desert'
+          ? isFar ? 88 : 56
+          : biome === 'coastal'
+            ? isFar ? 115 : 86
+            : isFar ? 136 : 96) +
+      rand() * 52;
     const distAhead = peakR + minClearanceM + (isFar ? 180 : 75) + rand() * 110;
     const ang = finishHeading + k * 0.21 + (rand() - 0.5) * 0.07;
     const mx = lastPt.x + Math.sin(ang) * distAhead;
     const mz = lastPt.z + Math.cos(ang) * distAhead;
     const aheadStyle: HorizonMountainSpec['ridgeStyle'] =
-      biome === 'coastal'
+      biome === 'coastal' || biome === 'desert'
         ? 'coastal_cliff'
         : isFar && biome !== 'forest'
           ? 'alpine_peak'
@@ -1321,7 +1707,7 @@ export function generateHorizonMountains(
   const backHeading = Math.atan2(-firstPt.tx, -firstPt.tz);
   for (let k = -2; k <= 2; k++) {
     const peakR = 56 + rand() * 28;
-    const peakH = (biome === 'alpine' ? 112 : biome === 'coastal' ? 78 : 76) + rand() * 44;
+    const peakH = (biome === 'alpine' ? 112 : biome === 'desert' ? 58 : biome === 'coastal' ? 78 : 76) + rand() * 44;
     const distBehind = peakR + minClearanceM + 68 + rand() * 90;
     const ang = backHeading + k * 0.34;
     const mx = firstPt.x + Math.sin(ang) * distBehind;

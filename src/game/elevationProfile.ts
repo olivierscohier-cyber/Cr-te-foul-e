@@ -122,16 +122,27 @@ export function buildCourseElevationProfile(race: RaceDefinition): CourseElevati
 
   const avgGainPct = (race.elevationGainM / totalDistanceM) * 100;
   const avgLossPct = (race.elevationLossM / totalDistanceM) * 100;
+  const isPureVertical = avgGainPct >= 14 && avgLossPct <= 2;
 
-  let climbShare = race.elevationGainM > 0 ? clamp(avgGainPct / 9.2, 0.14, 0.44) : 0;
-  let descentShare = race.elevationLossM > 0 ? clamp(avgLossPct / 8.6, 0.14, 0.44) : 0;
+  let climbShare = isPureVertical
+    ? 0.86
+    : race.elevationGainM > 0
+      ? clamp(avgGainPct / 9.2, 0.14, 0.44)
+      : 0;
+  let descentShare = isPureVertical
+    ? race.elevationLossM > 0
+      ? 0.04
+      : 0
+    : race.elevationLossM > 0
+      ? clamp(avgLossPct / 8.6, 0.14, 0.44)
+      : 0;
   const activeTotal = climbShare + descentShare;
-  if (activeTotal > 0.86) {
+  if (!isPureVertical && activeTotal > 0.86) {
     const scale = 0.86 / activeTotal;
     climbShare *= scale;
     descentShare *= scale;
   }
-  const flatShare = Math.max(0.14, 1 - climbShare - descentShare);
+  const flatShare = Math.max(isPureVertical ? 0.08 : 0.14, 1 - climbShare - descentShare);
 
   // Build ordered blueprint of varied sections with punctual 50-150m steep walls (+15%..+25%)
   // and technical descents (-12%..-22%) alternating with rolling 0-6% stretches.
@@ -144,7 +155,7 @@ export function buildCourseElevationProfile(race: RaceDefinition): CourseElevati
   const specs: RawSectionSpec[] = [];
 
   // Short grounded start flat (0% to 1.5%)
-  const startFlatWeight = Math.min(0.06, flatShare * 0.28);
+  const startFlatWeight = Math.min(isPureVertical ? 0.03 : 0.06, flatShare * 0.28);
   specs.push({
     kind: 'flat',
     weight: startFlatWeight,
@@ -170,26 +181,27 @@ export function buildCourseElevationProfile(race: RaceDefinition): CourseElevati
     const variation = 0.84 + rand() * 0.34;
     if (perCycleClimb > 0) {
       const hasWall = c < wallBudgetCount;
-      // Rolling false-flat lead-in (2.5% to 5.8%)
-      const falseFlatW = perCycleClimb * (0.44 + rand() * 0.12) * variation;
-      const steepW = perCycleClimb * (0.56 - rand() * 0.12) * variation;
+      // Rolling false-flat lead-in (2.5% to 5.8%, or steeper sustained climb on pure Vertical Kilometer)
+      const falseFlatW = perCycleClimb * (isPureVertical ? 0.24 : 0.44 + rand() * 0.12) * variation;
+      const steepW = perCycleClimb * (isPureVertical ? 0.76 : 0.56 - rand() * 0.12) * variation;
       specs.push({
         kind: 'false_flat',
         weight: Math.max(0.015, falseFlatW),
-        targetGradePct: 2.8 + rand() * 3.0, // 2.8% to 5.8%
+        targetGradePct: isPureVertical ? 14.0 + rand() * 3.5 : 2.8 + rand() * 3.0,
       });
       specs.push({
         kind: 'steep_climb',
         weight: Math.max(0.018, steepW * (hasWall ? 0.72 : 1.0)),
-        targetGradePct: 9.5 + rand() * 5.0, // 9.5% to 14.5%
+        targetGradePct: isPureVertical ? 20.5 + rand() * 4.0 : 9.5 + rand() * 5.0,
       });
       if (hasWall) {
         // Punctual trail wall ("coup de cul / mur"): 50m to 150m at +15% to +25%
         const wallLenM =
           Math.round((50 + rand() * (race.elevationGainM >= 350 ? 100 : 45)) / stepM) * stepM;
         const clampedWallLenM = clamp(wallLenM, 50, 150);
-        const wallGrade =
-          race.elevationGainM >= 350
+        const wallGrade = isPureVertical
+          ? 24.0 + rand() * 3.0
+          : race.elevationGainM >= 350
             ? 16.5 + rand() * 8.2 // +16.5% to +24.7%
             : 15.6 + rand() * 5.4; // +15.6% to +21.0% on milder courses
         specs.push({

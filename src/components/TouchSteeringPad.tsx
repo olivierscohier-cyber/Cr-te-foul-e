@@ -1,34 +1,46 @@
 import { useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
-import { computeRelativeTrackpadDelta, computeSteerPillPercent } from '../game/controls';
+import {
+  DEFAULT_STICK_DEADZONE,
+  computeSteerPillPercent,
+  computeThumbstickAxis,
+} from '../game/controls';
 
 interface TouchSteeringPadProps {
-  laneX: number; // -0.88..+0.88 runner lateral coordinate
+  /** Smoothed steering cursor in [-1, +1] synced with the runner's lateral velocity (returns smoothly to 0 on release) */
+  steerAxis: number;
   disabled?: boolean;
-  onRelativeDelta: (deltaLaneX: number) => void;
+  onSteerAxisChange: (axis: number) => void;
 }
 
 /**
- * Ergonomic Left-Thumb Harmonized Horizontal Steering Pill + Enlarged Relative Touch Zone.
- * - Visual control: generous 268–296px × 52px translucent pill (`rgba(15, 20, 25, 0.65)`)
+ * Ergonomic Left-Thumb Harmonized Horizontal Steering Pill + Enlarged Relative Analog Touch Zone.
+ * - Visual control: generous 268–292px × 52px translucent pill (`rgba(15, 20, 25, 0.65)`)
  *   matching the right-hand vertical pace gauge, with fine luminous border, center graduations,
- *   emerald fill indicator, and circular green/white thumb handle following the left thumb.
- * - Positioned comfortably 24px from the bottom and left safe edges so the central viewport
- *   around the runner remains 100% unobstructed.
- * - Entire lower-left zone around and inside the pill responds to relative horizontal gliding
- *   so the player never misses steering even when sliding slightly outside the pill.
+ *   emerald deviation fill, and circular green/white thumb handle synchronized with the
+ *   runner's smoothed lateral movement (gliding smoothly back to center on release).
+ * - Touch response: anchors wherever the left thumb lands inside the enlarged lower-left zone,
+ *   applies an 8% central deadzone and progressive quadratic curve (`sign(x) * |x|^1.6`)
+ *   so small trajectory adjustments feel ultra-fine and natural.
  * - Strictly isolates its own `pointerId` via Pointer Capture for conflict-free multi-touch.
  */
 export function TouchSteeringPad({
-  laneX,
+  steerAxis,
   disabled = false,
-  onRelativeDelta,
+  onSteerAxisChange,
 }: TouchSteeringPadProps) {
   const zoneRef = useRef<HTMLDivElement | null>(null);
+  const pillRef = useRef<HTMLDivElement | null>(null);
   const pointerIdRef = useRef<number | null>(null);
-  const lastClientXRef = useRef<number>(0);
+  const anchorClientXRef = useRef<number>(0);
   const [active, setActive] = useState(false);
   const [dragDir, setDragDir] = useState<-1 | 0 | 1>(0);
+
+  const getMaxTravelPx = () => {
+    const pillWidth = pillRef.current?.getBoundingClientRect().width ?? 280;
+    // Comfortable half-pill travel (~115–128px) so full deflection matches the pill width naturally
+    return Math.max(92, Math.min(132, pillWidth * 0.44));
+  };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (disabled) return;
@@ -38,9 +50,10 @@ export function TouchSteeringPad({
 
     e.stopPropagation();
     pointerIdRef.current = e.pointerId;
-    lastClientXRef.current = e.clientX;
+    anchorClientXRef.current = e.clientX;
     setActive(true);
     setDragDir(0);
+    onSteerAxisChange(0);
 
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -55,17 +68,21 @@ export function TouchSteeringPad({
     if (!zone) return;
 
     e.stopPropagation();
-    const dx = e.clientX - lastClientXRef.current;
-    lastClientXRef.current = e.clientX;
+    const maxTravelPx = getMaxTravelPx();
+    let dx = e.clientX - anchorClientXRef.current;
 
-    const rect = zone.getBoundingClientRect();
-    const deltaLaneX = computeRelativeTrackpadDelta(dx, rect.width);
-    if (Math.abs(deltaLaneX) > 0) {
-      onRelativeDelta(deltaLaneX);
+    // Sliding anchor beyond full travel so reversing direction immediately feels responsive
+    if (Math.abs(dx) > maxTravelPx) {
+      anchorClientXRef.current = e.clientX - Math.sign(dx) * maxTravelPx;
+      dx = Math.sign(dx) * maxTravelPx;
     }
 
-    if (dx < -1.0) setDragDir(-1);
-    else if (dx > 1.0) setDragDir(1);
+    const curvedAxis = computeThumbstickAxis(dx, maxTravelPx, DEFAULT_STICK_DEADZONE);
+    onSteerAxisChange(curvedAxis);
+
+    if (curvedAxis < -0.02) setDragDir(-1);
+    else if (curvedAxis > 0.02) setDragDir(1);
+    else setDragDir(0);
   };
 
   const releasePointer = (e?: React.PointerEvent<HTMLDivElement>) => {
@@ -73,10 +90,11 @@ export function TouchSteeringPad({
     pointerIdRef.current = null;
     setActive(false);
     setDragDir(0);
+    onSteerAxisChange(0);
   };
 
-  const pillPercent = computeSteerPillPercent(laneX); // 0..100 (50 = center)
-  // Keep the 38px circular thumb handle nested neatly inside the 52px tall pill track
+  const clampedAxis = Math.max(-1, Math.min(1, Number.isFinite(steerAxis) ? steerAxis : 0));
+  const pillPercent = computeSteerPillPercent(clampedAxis, 1.0); // 0..100 (50 = center)
   const fillLeftPct = Math.min(50, pillPercent);
   const fillWidthPct = Math.abs(pillPercent - 50);
 
@@ -100,6 +118,7 @@ export function TouchSteeringPad({
     >
       {/* Harmonized Horizontal Steering Pill anchored 24px from bottom & left safe edges */}
       <div
+        ref={pillRef}
         data-testid="touch-steer-pill"
         data-active={active ? 'true' : 'false'}
         className={`pointer-events-none absolute flex h-[52px] w-[268px] max-w-[calc(100%-32px)] items-center rounded-full border transition-all duration-100 md:w-[292px] ${
@@ -118,13 +137,13 @@ export function TouchSteeringPad({
           className="absolute inset-x-4 top-1/2 h-2 -translate-y-1/2 rounded-full bg-white/10"
         />
 
-        {/* Emerald active deviation fill from center graduation toward runner thumb position */}
+        {/* Emerald active deviation fill from center graduation toward smoothed steering cursor */}
         <div
           aria-hidden="true"
           className="absolute inset-x-6 top-1/2 h-2 -translate-y-1/2 overflow-hidden rounded-full"
         >
           <div
-            className="absolute inset-y-0 rounded-full transition-[left,width] duration-75"
+            className="absolute inset-y-0 rounded-full transition-[left,width] duration-75 ease-out"
             style={{
               left: `${fillLeftPct}%`,
               width: `${fillWidthPct}%`,
@@ -162,15 +181,15 @@ export function TouchSteeringPad({
           <span className="absolute left-[87.5%] top-1/2 h-2 w-[1.5px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/25" />
         </div>
 
-        {/* Circular Green/White Thumb Handle inside padded track travel */}
+        {/* Circular Green/White Thumb Handle synchronized with smoothed lateral motion */}
         <div className="pointer-events-none absolute inset-x-[26px] top-1/2 -translate-y-1/2">
           <div
             data-testid="touch-steer-thumb"
             aria-hidden="true"
-            className={`absolute top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[#2ea06e] shadow-[0_2px_12px_rgba(0,0,0,0.5)] transition-transform ${
+            className={`absolute top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-[#2ea06e] shadow-[0_2px_12px_rgba(0,0,0,0.5)] transition-[left,transform] ease-out ${
               active
-                ? 'scale-110 ring-4 ring-emerald-300/30 duration-0'
-                : 'scale-100 duration-100'
+                ? 'scale-110 ring-4 ring-emerald-300/30 duration-75'
+                : 'scale-100 duration-150'
             }`}
             style={{ left: `${pillPercent}%` }}
           >

@@ -38,7 +38,7 @@ export interface EquipmentItem {
   efficiencyBonus?: number;
 }
 
-export type RaceBiome = 'village' | 'forest' | 'alpine' | 'coastal';
+export type RaceBiome = 'village' | 'forest' | 'alpine' | 'coastal' | 'desert';
 
 export type RaceImageKey =
   | 'villageRoad'
@@ -49,7 +49,13 @@ export type RaceImageKey =
   | 'alpineRidges'
   | 'basqueCausses'
   | 'volcanicReunion'
-  | 'sierraCanyon';
+  | 'sierraCanyon'
+  | 'kilometreVertical'
+  | 'hardrockSanJuan'
+  | 'barkleyForest'
+  | 'saharaSables'
+  | 'torAosta'
+  | 'transpyreneeGr10';
 
 export interface RaceDefinition {
   id: string;
@@ -152,6 +158,9 @@ export interface RaceSegment {
 
 export type WeatherMood = 'misty_morning' | 'forest_sun' | 'trail_rain';
 export type WeatherMode = 'auto' | WeatherMood;
+export type RacePhase = 'countdown' | 'running' | 'finished';
+export type CountdownDisplayValue = 5 | 4 | 3 | 2 | 1 | 'GO' | null;
+export type EffortZone = 'recovery' | 'endurance' | 'red';
 
 export interface LiveRaceHud {
   elapsedSeconds: number;
@@ -163,11 +172,15 @@ export interface LiveRaceHud {
   totalParticipants: number;
   energy: number; // 0..100
   effort: number; // 0..100
+  effortLoad: number; // flat-equivalent effort intensity (GAP km/h)
+  energyDeltaPerSec: number; // live physiological stamina rate (%/s)
+  effortZone: EffortZone; // 'recovery' | 'endurance' | 'red'
   speedKmh: number;
   currentTerrain: TerrainType;
   laneTerrains: [TerrainType, TerrainType, TerrainType];
   currentLane: 0 | 1 | 2;
   laneX: number; // -0.88..+0.88 lateral position on trail
+  steerCursor: number; // -1..+1 smoothed steering axis synced with horizontal pill (returns smoothly to 0 on release)
   slope: number;
   gradePct: number;
   altitudeM: number;
@@ -176,7 +189,7 @@ export interface LiveRaceHud {
   inMud: boolean;
   overRiver: boolean;
   isWalking: boolean;
-  animState?: 'walk' | 'jog' | 'stumble' | 'victory';
+  animState?: 'idle' | 'walk' | 'jog' | 'stumble' | 'victory';
   boostTimer: number;
   activeBoostKind: 'powder' | 'gel' | null;
   hydrationTimer: number;
@@ -192,6 +205,11 @@ export interface LiveRaceHud {
   descentRisk: number; // 0..1 downhill fall/stumble risk index (only >0 on steep descents <-10%)
   isBraking: boolean; // true when actively braking in a steep descent
   isPowerHiking: boolean; // true when auto-switching to power-hiking walk in a steep climb
+  racePhase: RacePhase;
+  countdownSecondsLeft: number; // 5..0 during countdown, 0 when running
+  countdownDisplay: CountdownDisplayValue; // 5,4,3,2,1,'GO',null
+  goBannerOpacity: number; // 1..0 fade-out after GO!
+  startGridRank: number; // 1-based assigned SAS corral starting slot
 }
 
 export interface FinishedRaceOutcome {

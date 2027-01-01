@@ -10,7 +10,7 @@ import {
 
 export { CROSSFADE_DURATION_SEC };
 export type GLBAnimRole = 'jog' | 'walk' | 'stumble' | 'victory';
-export type RunnerAnimState = 'walk' | 'jog' | 'stumble' | 'victory';
+export type RunnerAnimState = 'idle' | 'walk' | 'jog' | 'stumble' | 'victory';
 export type GLBGender = 'male' | 'female';
 
 const ALL_ROLES: readonly GLBAnimRole[] = ['jog', 'walk', 'stumble', 'victory'];
@@ -1304,6 +1304,8 @@ export class GLBRunnerManager {
     let animTime = phaseOffset;
     let smoothedCurveLean = 0;
     const crossFadeSec = 0.35;
+    const baseHolderPosY = holder.position.y;
+    let idlePaused = false;
 
     const transitionAction = (
       nextAction: THREE.AnimationAction | null,
@@ -1385,6 +1387,50 @@ export class GLBRunnerManager {
       dorsalKit.position.copy(restDorsalPos).add(spineDelta);
     };
 
+    const updateIdle = (_dt: number, elapsedSec: number) => {
+      activeState = 'idle';
+      idlePaused = true;
+      const idleAction = actions.walk ?? actions.jog;
+      if (idleAction) {
+        if (actions.jog && actions.jog !== idleAction) {
+          actions.jog.setEffectiveWeight(0);
+          actions.jog.paused = true;
+        }
+        if (actions.walk && actions.walk !== idleAction) {
+          actions.walk.setEffectiveWeight(0);
+          actions.walk.paused = true;
+        }
+        idleAction.enabled = true;
+        idleAction.setEffectiveWeight(1);
+        idleAction.paused = true;
+        idleAction.time = 0;
+        if (!idleAction.isRunning()) idleAction.play();
+        currentAction = idleAction;
+      }
+      if (actions.victory) {
+        actions.victory.setEffectiveWeight(0);
+        actions.victory.enabled = false;
+        if (actions.victory.isRunning()) actions.victory.stop();
+      }
+      // Sample exact frame 0 pose without advancing locomotion cycle
+      mixer.update(0);
+      syncDorsalKitToSpine();
+
+      // Subtle living breathing / anticipation sway on the starting grid
+      const phase = elapsedSec + phaseOffset * 6.28;
+      const breath = Math.sin(phase * 2.1);
+      const microSway = Math.sin(phase * 1.15);
+      holder.position.y = baseHolderPosY + breath * 0.008;
+      holder.rotation.x = -0.018 + breath * 0.012;
+      holder.rotation.z = microSway * 0.016;
+
+      if (auraRing) {
+        const mat = auraRing.material as THREE.MeshStandardMaterial;
+        mat.opacity = 0;
+        auraRing.visible = false;
+      }
+    };
+
     const updateAnimation = (
       dt: number,
       speedKmh: number,
@@ -1395,6 +1441,18 @@ export class GLBRunnerManager {
       curveLean = 0,
     ) => {
       const safeDt = Math.max(0, dt);
+      if (idlePaused) {
+        idlePaused = false;
+        holder.position.y = baseHolderPosY;
+        if (actions.jog) {
+          actions.jog.paused = false;
+          actions.jog.time = phaseOffset * Math.max(0.05, jogClip?.duration ?? 0.7);
+        }
+        if (actions.walk) {
+          actions.walk.paused = false;
+          actions.walk.time = phaseOffset * Math.max(0.05, walkClip?.duration ?? 1.0);
+        }
+      }
       animTime += safeDt;
 
       if (hasWon) {
@@ -1514,6 +1572,7 @@ export class GLBRunnerManager {
       gender: resolvedGender,
       update: (delta: number, speedKmh: number) => updateAnimation(delta, speedKmh),
       updateAnimation,
+      updateIdle,
       triggerStumble,
       triggerVictory,
       setHasWon,

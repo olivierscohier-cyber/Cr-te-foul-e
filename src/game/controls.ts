@@ -4,11 +4,42 @@
  */
 
 export const DEFAULT_STICK_DEADZONE = 0.08;
+export const STEER_RESPONSE_EXPONENT = 1.6;
+export const MAX_LATERAL_SPEED_MPS = 3.0; // Gentle, realistic lateral speed (2.8–3.2 m/s, ~45% softer than instant snapping)
 
 /**
- * Converts a horizontal pointer delta (`dx` in px) relative to the gamepad center
- * into a smooth, clamped analog steering axis in `[-1, 1]` with deadzone and gentle
- * precision curve (fine lane adjustments near center, snappy dodges near the edge).
+ * Applies a central deadzone (default 8%) and progressive quadratic-style response curve
+ * (`Math.sign(x) * Math.pow(Math.abs(x), 1.6)`) to a normalized steering input in `[-1, 1]`.
+ * Ignores tiny involuntary thumb tremors while keeping micro-adjustments ultra-precise.
+ */
+export function applySteerDeadzoneAndCurve(
+  rawInput: number,
+  deadzone = DEFAULT_STICK_DEADZONE,
+  exponent = STEER_RESPONSE_EXPONENT,
+): number {
+  if (!Number.isFinite(rawInput)) return 0;
+  const clamped = Math.max(-1, Math.min(1, rawInput));
+  const abs = Math.abs(clamped);
+  const safeDeadzone = Math.max(0, Math.min(0.5, deadzone));
+  if (abs <= safeDeadzone) return 0;
+  const rescaled = (abs - safeDeadzone) / (1 - safeDeadzone);
+  const curved = Math.pow(rescaled, exponent);
+  return Math.sign(clamped) * Math.min(1, curved);
+}
+
+/**
+ * Computes the runner's maximum lateral speed in meters/second (~2.85 to 3.15 m/s,
+ * ~3.0 m/s for a starter athlete), scaled subtly by concentration stat.
+ */
+export function computeMaxLateralSpeedMps(concentreStat = 10): number {
+  const focusNorm = Math.max(0, Math.min(1, (Number.isFinite(concentreStat) ? concentreStat : 10) / 20));
+  return 2.85 + focusNorm * 0.3; // 2.85..3.15 m/s
+}
+
+/**
+ * Converts a horizontal pointer delta (`dx` in px) relative to the steering anchor
+ * into a smooth, clamped analog steering axis in `[-1, 1]` with an 8% central deadzone
+ * and progressive `Math.sign(input) * Math.pow(Math.abs(input), 1.6)` response curve.
  */
 export function computeThumbstickAxis(
   dx: number,
@@ -16,13 +47,7 @@ export function computeThumbstickAxis(
   deadzone = DEFAULT_STICK_DEADZONE,
 ): number {
   if (!(maxRadius > 0) || !Number.isFinite(dx)) return 0;
-  const raw = Math.max(-1, Math.min(1, dx / maxRadius));
-  const abs = Math.abs(raw);
-  if (abs <= deadzone) return 0;
-  const rescaled = (abs - deadzone) / (1 - deadzone);
-  // Gentle quadratic blend (0.65 linear + 0.35 squared) for tactile precision
-  const curved = rescaled * (0.65 + 0.35 * rescaled);
-  return Math.sign(raw) * Math.min(1, curved);
+  return applySteerDeadzoneAndCurve(dx / maxRadius, deadzone, STEER_RESPONSE_EXPONENT);
 }
 
 /**
@@ -45,8 +70,6 @@ export function resolveCombinedSteerInput(
  * Converts a horizontal relative finger movement (`deltaXPx`) inside the left-thumb
  * trackpad zone into a smooth lateral trail displacement delta (where full trail width
  * spans `[-0.88, +0.88]`, total 1.76 units).
- * Dragging ~38% of the half-screen width sweeps across the entire trail comfortably
- * without lifting or aiming at a fixed button.
  */
 export function computeRelativeTrackpadDelta(
   deltaXPx: number,
@@ -54,7 +77,6 @@ export function computeRelativeTrackpadDelta(
   sensitivity = 1.0,
 ): number {
   if (!Number.isFinite(deltaXPx) || !(zoneWidthPx > 0)) return 0;
-  // Effective full-trail sweep distance in CSS pixels (ergonomic thumb sweep: 95..185px)
   const sweepPx = Math.max(95, Math.min(185, zoneWidthPx * 0.44));
   const rawDelta = (deltaXPx / sweepPx) * 1.76 * sensitivity;
   return Math.max(-0.9, Math.min(0.9, rawDelta));

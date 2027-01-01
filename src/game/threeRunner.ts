@@ -58,11 +58,12 @@ export interface Runner3DRig {
     hydroActive: boolean,
     curveLean?: number,
   ) => void;
+  updateIdle?: (dt: number, elapsedSec: number) => void;
   triggerStumble?: () => void;
   triggerVictory?: (distanceKm: number, totalDistanceKm: number, rank?: number) => boolean;
   setHasWon?: (won: boolean) => void;
   getHasWon?: () => boolean;
-  getAnimState?: () => 'walk' | 'jog' | 'stumble' | 'victory';
+  getAnimState?: () => 'idle' | 'walk' | 'jog' | 'stumble' | 'victory';
   updatePose: (
     phase: number,
     walking: boolean,
@@ -546,7 +547,7 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
   const STUMBLE_ANIM_DURATION = 1.5;
   let victoryTime = 0;
   let internalPhase = opts.initialPhaseOffset ?? 0;
-  let activeState: 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
+  let activeState: 'idle' | 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
 
   const triggerStumble = () => {
     if (hasWon) return;
@@ -785,6 +786,40 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     updatePose(internalPhase, isWalking, slope, boostActive, hydroActive, smoothedCurveLean);
   };
 
+  const updateIdle = (_dt: number, elapsedSec: number) => {
+    const phase = elapsedSec + (opts.initialPhaseOffset ?? 0) * 6.28;
+    const breath = Math.sin(phase * 2.1);
+    const microSway = Math.sin(phase * 1.05);
+    const headLook = Math.sin(phase * 0.72 + 0.9) * (opts.isPlayer ? 0.06 : 0.17);
+
+    hipsPivot.position.y = 0.91 + breath * 0.009;
+    hipsPivot.rotation.set(0, microSway * 0.035, microSway * 0.016);
+    torsoPivot.rotation.set(-0.07 + breath * 0.018, -microSway * 0.025 + headLook * 0.25, 0);
+
+    leftLeg.thighPivot.rotation.x = 0.04;
+    rightLeg.thighPivot.rotation.x = -0.05;
+    leftLeg.kneePivot.rotation.x = 0.08;
+    rightLeg.kneePivot.rotation.x = 0.09;
+
+    leftArm.shPivot.rotation.set(-0.16 + breath * 0.025, 0, -0.14);
+    rightArm.shPivot.rotation.set(-0.16 - breath * 0.02, 0, 0.14);
+    leftArm.elbowPivot.rotation.x = -0.48;
+    rightArm.elbowPivot.rotation.x = -0.48;
+
+    headPivot.rotation.x = 0.03 + breath * 0.015;
+    headPivot.rotation.y = headLook;
+    if (ponytailPivot) {
+      ponytailPivot.rotation.z = microSway * 0.06;
+      ponytailPivot.rotation.x = 0.16;
+    }
+    if (auraRing) {
+      const mat = auraRing.material as THREE.MeshStandardMaterial;
+      mat.opacity = 0;
+      auraRing.visible = false;
+    }
+    activeState = 'idle';
+  };
+
   const dispose = () => {
     for (const gm of localGeoms) gm.dispose();
     for (const m of localMaterials) m.dispose();
@@ -810,6 +845,7 @@ export function createRunner3D(opts: Runner3DOptions, castShadow: boolean): Runn
     update: (delta: number, speedKmh: number) =>
       updateAnimation(delta, speedKmh, speedKmh < 6.5, 0, false, false),
     updateAnimation,
+    updateIdle,
     triggerStumble,
     triggerVictory,
     setHasWon,
@@ -1159,7 +1195,7 @@ export function createGltfRunner3D(
   let animTime = opts.initialPhaseOffset ?? 0;
   let stumbleTimer = 0;
   let victoryUnlocked = false;
-  let activeState: 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
+  let activeState: 'idle' | 'walk' | 'jog' | 'stumble' | 'victory' = 'jog';
   let currentAction: THREE.AnimationAction | null = runAction ?? walkAction ?? null;
   let smoothedCurveLean = 0;
 
@@ -1209,6 +1245,43 @@ export function createGltfRunner3D(
     return true;
   };
 
+  const baseHolderPosY = modelHolder.position.y;
+  let idlePaused = false;
+
+  const updateIdle = (_dt: number, elapsedSec: number) => {
+    activeState = 'idle';
+    idlePaused = true;
+    const idleAction = walkAction ?? runAction;
+    if (idleAction) {
+      if (currentAction && currentAction !== idleAction) {
+        currentAction.setEffectiveWeight(0);
+        currentAction.paused = true;
+      }
+      idleAction.enabled = true;
+      idleAction.setEffectiveWeight(1);
+      idleAction.paused = true;
+      idleAction.time = 0;
+      currentAction = idleAction;
+    }
+    if (victoryAction) {
+      victoryAction.setEffectiveWeight(0);
+      victoryAction.enabled = false;
+      if (victoryAction.isRunning()) victoryAction.stop();
+    }
+    mixer.update(0);
+    const phase = elapsedSec + (opts.initialPhaseOffset ?? 0) * 6.28;
+    const breath = Math.sin(phase * 2.1);
+    const microSway = Math.sin(phase * 1.1);
+    modelHolder.position.y = baseHolderPosY + breath * 0.008;
+    modelHolder.rotation.x = -0.02 + breath * 0.012;
+    modelHolder.rotation.z = microSway * 0.015;
+    if (auraRing) {
+      const mat = auraRing.material as THREE.MeshStandardMaterial;
+      mat.opacity = 0;
+      auraRing.visible = false;
+    }
+  };
+
   const updateAnimation = (
     dt: number,
     speedKmh: number,
@@ -1219,6 +1292,12 @@ export function createGltfRunner3D(
     curveLean = 0,
   ) => {
     const safeDt = Math.max(0, dt);
+    if (idlePaused) {
+      idlePaused = false;
+      modelHolder.position.y = baseHolderPosY;
+      if (runAction) runAction.paused = false;
+      if (walkAction) walkAction.paused = false;
+    }
     animTime += safeDt;
     if (stumbleTimer > 0) stumbleTimer = Math.max(0, stumbleTimer - safeDt);
 
@@ -1334,6 +1413,7 @@ export function createGltfRunner3D(
     update: (delta: number, speedKmh: number) =>
       updateAnimation(delta, speedKmh, speedKmh < 6.5, 0, false, false),
     updateAnimation,
+    updateIdle,
     triggerStumble,
     triggerVictory,
     setHasWon,

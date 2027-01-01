@@ -87,7 +87,8 @@ test('first race is free, front row start, rewards granted for top 10 only', () 
   assert.equal(access.unlocked, true);
   assert.equal(access.canAfford, true);
 
-  assert.equal(computeStartPosition(null, 17), 1);
+  assert.equal(computeStartPosition(null, 17), 17);
+  assert.equal(computeStartPosition(1, 17), 1);
   assert.equal(computeStartPosition(7, 25), 7);
 
   const r1 = calculateRaceRewards(village, 1);
@@ -159,7 +160,11 @@ test('generated course cumulative D+ and D- accurately match every race definiti
       Math.abs(totals.lossM - race.elevationLossM) <= 3,
       `${race.id} D- mismatch: got ${totals.lossM}, expected ${race.elevationLossM}`,
     );
-    assert.ok(course.some((s) => s.hasRiver), `${race.id} should feature a scenic river crossing`);
+    if (race.biome === 'desert') {
+      assert.ok(!course.some((s) => s.hasRiver), `${race.id} desert biome should stay arid without alpine rivers`);
+    } else {
+      assert.ok(course.some((s) => s.hasRiver), `${race.id} should feature a scenic river crossing`);
+    }
   }
 });
 
@@ -1372,7 +1377,7 @@ test('energy drain is fair and early races (Course du Village & Foulée des Sous
 
   const village = RACES_CATALOG[0]; // 5 km, 30s
   const forest = RACES_CATALOG[1]; // 12 km, 45s
-  const utmb = RACES_CATALOG[RACES_CATALOG.length - 1]; // 171 km, 180s
+  const utmb = RACES_CATALOG.find((r) => r.id === 'utmb_171k')!; // 171 km, 180s
 
   // 1. First beginner race gives AI bots zero free gear/consumables so a new player races on equal footing
   const villageBots = Array.from({ length: village.botCount }, (_, i) =>
@@ -1480,11 +1485,16 @@ test('energy drain is fair and early races (Course du Village & Foulée des Sous
     `Expected starter player at 55% effort on 12km to finish inside Top 8, got #${forestSteady.position}`,
   );
 
-  // All-out 100% sprinting still depletes energy before finish so pacing remains meaningful
+  // All-out 100% sprinting drains heavily on 5km (~20s) and exhausts before finish on 12km (~30s, matching 25-45s red zone)
   const villageMaxSprint = simulateRace(village, 100);
   assert.ok(
-    villageMaxSprint.endEnergy < 5,
-    `Holding 100% sprint all race should drain energy near 0% (got ${villageMaxSprint.endEnergy.toFixed(1)}%)`,
+    villageMaxSprint.endEnergy < 42,
+    `Holding 100% sprint all 5km should burn >58% energy (got ${villageMaxSprint.endEnergy.toFixed(1)}% left)`,
+  );
+  const forestMaxSprint = simulateRace(forest, 100);
+  assert.ok(
+    forestMaxSprint.endEnergy < 12,
+    `Holding 100% sprint all 12km (~30s) should exhaust runner near 0% (got ${forestMaxSprint.endEnergy.toFixed(1)}%)`,
   );
 
   // Elite UTMB bots remain strong and equipped so career progression stays rewarding
@@ -1496,11 +1506,12 @@ test('energy drain is fair and early races (Course du Village & Foulée des Sous
 });
 
 test('RACES_CATALOG includes iconic real-world races with unique IDs and smooth ticket unlock progression', () => {
-  assert.ok(RACES_CATALOG.length >= 15, `Expected at least 15 races, got ${RACES_CATALOG.length}`);
+  assert.ok(RACES_CATALOG.length >= 21, `Expected at least 21 races, got ${RACES_CATALOG.length}`);
   const ids = new Set(RACES_CATALOG.map((r) => r.id));
   assert.equal(ids.size, RACES_CATALOG.length, 'Every race ID must be unique');
 
   const expectedFamous = [
+    'kilometre_vertical_5k',
     'marseille_cassis_20k',
     'sierre_zinal_31k',
     'zegama_aizkorri_42k',
@@ -1510,11 +1521,19 @@ test('RACES_CATALOG includes iconic real-world races with unique IDs and smooth 
     'ccc_100k',
     'western_states_161k',
     'diagonale_165k',
+    'hardrock_100_161k',
     'utmb_171k',
+    'barkley_160k',
+    'marathon_des_sables_250k',
+    'tor_des_geants_330k',
+    'transpyrenee_866k',
   ];
   for (const id of expectedFamous) {
     assert.ok(ids.has(id), `Famous race "${id}" must exist in RACES_CATALOG`);
   }
+
+  const mds = RACES_CATALOG.find((r) => r.id === 'marathon_des_sables_250k')!;
+  assert.equal(mds.biome, 'desert', 'Marathon des Sables must use the Saharan desert biome');
 
   for (let i = 1; i < RACES_CATALOG.length; i++) {
     assert.ok(
@@ -1604,7 +1623,9 @@ test('steep trail elevation profile generates walls (+15..+25%) and technical de
     const walls = prof.sections.filter((s) => s.kind === 'steep_wall');
     const techDescents = prof.sections.filter((s) => s.kind === 'steep_descent');
     assert.ok(walls.length >= 1, `${race.id} should include at least one steep_wall section`);
-    assert.ok(techDescents.length >= 1, `${race.id} should include at least one steep_descent section`);
+    if (race.elevationLossM >= 200) {
+      assert.ok(techDescents.length >= 1, `${race.id} should include at least one steep_descent section`);
+    }
 
     for (const w of walls) {
       const lenM = w.endM - w.startM;
@@ -1619,7 +1640,9 @@ test('steep trail elevation profile generates walls (+15..+25%) and technical de
       if (s.gradePct < minGrade) minGrade = s.gradePct;
     }
     assert.ok(maxGrade >= 14.5, `${race.id} should peak at a steep wall (>=14.5%), got ${maxGrade.toFixed(1)}%`);
-    assert.ok(minGrade <= -11.5, `${race.id} should feature a technical descent (<=-11.5%), got ${minGrade.toFixed(1)}%`);
+    if (race.elevationLossM >= 200) {
+      assert.ok(minGrade <= -11.5, `${race.id} should feature a technical descent (<=-11.5%), got ${minGrade.toFixed(1)}%`);
+    }
 
     const extremeMarkers = prof.gradeMarkers.filter((m) => m.severity === 'extreme');
     assert.ok(extremeMarkers.length >= 1, `${race.id} should surface at least one extreme grade marker`);
@@ -2292,3 +2315,485 @@ test('every catalog race maps to a valid photorealistic landscape asset and Mars
     );
   }
 });
+
+test('terrain surface shader separates road markings from natural Perlin grass-edge trails and computes normalized triplanar rock weights', async () => {
+  const {
+    computeRoadCenterlineMaskCpu,
+    computeTrailEdgeBlendCpu,
+    computeTriplanarWeightsCpu,
+  } = await import('./terrainShaders');
+
+  // 1. Road keeps clean asphalt across center & lanes, barely feathering only at outer edge
+  assert.equal(computeTrailEdgeBlendCpu(0.0, 0.5, true), 0);
+  assert.equal(computeTrailEdgeBlendCpu(0.5, 0.5, true), 0);
+  assert.ok(computeTrailEdgeBlendCpu(0.95, 0.5, true) < 0.25);
+
+  // 2. Natural trail lets Perlin-modulated verge grass encroach organically onto shoulders
+  const trailCenter = computeTrailEdgeBlendCpu(0.15, 0.5, false);
+  const trailMidEdge = computeTrailEdgeBlendCpu(0.74, 0.25, false);
+  const trailOuterEdge = computeTrailEdgeBlendCpu(0.94, 0.25, false);
+  assert.equal(trailCenter, 0, 'Natural trail center must stay clear dirt/rock');
+  assert.ok(trailMidEdge > 0.1 && trailOuterEdge > trailMidEdge, 'Natural trail shoulders must blend organically into verge grass');
+
+  // 3. Discreet dashed centerline appears ONLY on route segments and fades to 0 on road->trail transitions & natural trails
+  const roadDashCenter = computeRoadCenterlineMaskCpu(0.0, 1.5, 0.0, true);
+  const roadDashGap = computeRoadCenterlineMaskCpu(0.0, 5.0, 0.0, true);
+  const roadTransition = computeRoadCenterlineMaskCpu(0.0, 1.5, 0.7, true);
+  const naturalTrailCenter = computeRoadCenterlineMaskCpu(0.0, 1.5, 0.0, false);
+  assert.ok(roadDashCenter > 0.5, `Route centerline dash should appear at road center, got ${roadDashCenter}`);
+  assert.equal(roadDashGap, 0, 'Route centerline must be dashed, not a continuous stripe');
+  assert.equal(roadTransition, 0, 'Route centerline must fade out completely across road-to-trail transitions');
+  assert.equal(naturalTrailCenter, 0, 'Natural trails must NEVER display white road markings');
+
+  // 4. Triplanar weights are non-negative and sum strictly to 1.0 for arbitrary rock normals
+  for (const [nx, ny, nz] of [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0.577, 0.577, 0.577],
+    [-0.3, 0.85, 0.43],
+  ]) {
+    const w = computeTriplanarWeightsCpu(nx, ny, nz);
+    assert.ok(w.wx >= 0 && w.wy >= 0 && w.wz >= 0);
+    assert.ok(Math.abs(w.wx + w.wy + w.wz - 1) < 1e-6, `Triplanar weights must sum to 1, got ${w.wx + w.wy + w.wz}`);
+  }
+});
+
+test('alpha-cutout crossed-card foliage geometries and double-sided non-mirrored beach flags have valid topology and UV orientation', async () => {
+  const {
+    FOLIAGE_ALPHA_TEST,
+    buildSpruceCanopyGeometry,
+    buildMedPineCanopyGeometry,
+    buildBroadleafCanopyGeometry,
+    buildGrassClumpGeometry,
+    buildFernRosetteGeometry,
+    buildShrubCardsGeometry,
+    buildDoubleSidedBeachFlagGeometry,
+  } = await import('./foliageAssets');
+
+  assert.equal(FOLIAGE_ALPHA_TEST, 0.5);
+
+  const foliageBuilders = [
+    ['spruce', buildSpruceCanopyGeometry],
+    ['medPine', buildMedPineCanopyGeometry],
+    ['broadleaf', buildBroadleafCanopyGeometry],
+    ['grass', buildGrassClumpGeometry],
+    ['fern', buildFernRosetteGeometry],
+    ['shrub', buildShrubCardsGeometry],
+  ] as const;
+
+  for (const [name, builder] of foliageBuilders) {
+    const geom = builder();
+    const pos = geom.getAttribute('position');
+    const norm = geom.getAttribute('normal');
+    const uv = geom.getAttribute('uv');
+    const idx = geom.getIndex();
+    assert.ok(pos && pos.count >= 12, `${name} geometry must have crossed-card vertices`);
+    assert.ok(norm && norm.count === pos.count, `${name} must define normals for every vertex`);
+    assert.ok(uv && uv.count === pos.count, `${name} must define UVs for alpha-cutout textures`);
+    assert.ok(idx && idx.count >= 18, `${name} must be indexed triangles`);
+    geom.dispose();
+  }
+
+  // Verify double-sided beach flags never mirror text on either left (1) or right (-1) side or front/back face
+  for (const side of [1, -1] as const) {
+    const flag = buildDoubleSidedBeachFlagGeometry(side);
+    const pos = flag.getAttribute('position');
+    const norm = flag.getAttribute('normal');
+    const uv = flag.getAttribute('uv');
+    assert.ok(pos && norm && uv);
+
+    let frontXMinU = Infinity;
+    let frontXMaxU = -Infinity;
+    let frontMinX = Infinity;
+    let frontMaxX = -Infinity;
+    let backXMinU = Infinity;
+    let backXMaxU = -Infinity;
+    let backMinX = Infinity;
+    let backMaxX = -Infinity;
+
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const nz = norm.getZ(i);
+      const u = uv.getX(i);
+      if (nz > 0.5) {
+        if (x < frontMinX) { frontMinX = x; frontXMinU = u; }
+        if (x > frontMaxX) { frontMaxX = x; frontXMaxU = u; }
+      } else if (nz < -0.5) {
+        if (x < backMinX) { backMinX = x; backXMinU = u; }
+        if (x > backMaxX) { backMaxX = x; backXMaxU = u; }
+      }
+    }
+
+    // Front (+Z) viewer looks toward -Z -> viewer's left is minX (u=0), right is maxX (u=1)
+    assert.ok(frontXMaxU > frontXMinU + 0.9, `Side ${side} front face must map U left->right (+X)`);
+    // Back (-Z) viewer looks toward +Z -> viewer's left is maxX (u=0), right is minX (u=1)
+    assert.ok(backXMinU > backXMaxU + 0.9, `Side ${side} back face must map U left->right (-X) so text never mirrors`);
+    flag.dispose();
+  }
+});
+
+test('weather lighting keeps warm crisp sunlight, punchy exposure, and clean low-washout aerial haze', async () => {
+  const { evaluateWeatherState } = await import('./weatherSystem');
+
+  const morning = evaluateWeatherState(0.05, 420, 420, 320, 'forest', 'auto');
+  const sun = evaluateWeatherState(0.5, 560, 420, 320, 'forest', 'auto');
+
+  assert.ok(sun.sunIntensity >= 3.5, `Expected crisp sunlit intensity >= 3.5, got ${sun.sunIntensity}`);
+  assert.ok(sun.exposure >= 0.95, `Expected punchy sunlit exposure >= 0.95, got ${sun.exposure}`);
+  assert.ok(morning.fogDensity < 0.0045, `Expected clean aerial valley haze < 0.0045, got ${morning.fogDensity}`);
+});
+
+test('SAS starting corral places runners in an organic staggered quinconce peloton while strictly preserving SAS rank depth and 5s camera approach', async () => {
+  const {
+    COUNTDOWN_DURATION_SEC,
+    START_GRID_FIRST_ROW_OFFSET_M,
+    START_GRID_JITTER_M,
+    START_GRID_ROW_SPACING_M,
+    computeCountdownApproachOffset,
+    computeStartGridSlot,
+  } = await import('./rules');
+
+  assert.equal(COUNTDOWN_DURATION_SEC, 5);
+  assert.equal(START_GRID_ROW_SPACING_M, 1.2);
+  assert.equal(START_GRID_JITTER_M, 0.35);
+
+  // First race (null) -> very back of pack (17/17)
+  assert.equal(computeStartPosition(null, 17), 17);
+  // Previous 1st -> pole position row 0
+  assert.equal(computeStartPosition(1, 17), 1);
+  // Previous 10th -> 10th place mid-peloton
+  assert.equal(computeStartPosition(10, 17), 10);
+  // Previous 25th in a 17-runner race -> clamped to 17
+  assert.equal(computeStartPosition(25, 17), 17);
+
+  const slots = Array.from({ length: 17 }, (_, i) => computeStartGridSlot(i + 1, 17, 42));
+
+  // Verify every runner stays within ±0.35m of their logical row, stays cleanly behind start arch,
+  // and maintains strict monotonic rank depth (rank 1 < rank 2 < ... < rank 17).
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    const expectedRow = Math.floor(i / 3);
+    const baseRowDepth = START_GRID_FIRST_ROW_OFFSET_M + expectedRow * START_GRID_ROW_SPACING_M;
+    assert.equal(s.row, expectedRow);
+    assert.ok(s.distanceBehindStartM >= 0.85, `Rank ${s.rank} must remain safely behind DÉPART line`);
+    assert.ok(
+      Math.abs(s.distanceBehindStartM - baseRowDepth) <= START_GRID_JITTER_M + 1e-6,
+      `Rank ${s.rank} longitudinal stagger ${s.distanceBehindStartM - baseRowDepth}m must stay within ±${START_GRID_JITTER_M}m`,
+    );
+    assert.ok(s.laneX >= -0.82 && s.laneX <= 0.82, `Rank ${s.rank} laneX must stay within usable trail width`);
+    if (i > 0) {
+      assert.ok(
+        s.distanceBehindStartM > slots[i - 1].distanceBehindStartM,
+        `SAS depth must stay strictly ordered: rank ${s.rank} (${s.distanceBehindStartM}m) > rank ${slots[i - 1].rank} (${slots[i - 1].distanceBehindStartM}m)`,
+      );
+    }
+  }
+
+  // Organic quinconce spread: NOT 3 fixed columns — wide dispersion across full trail width
+  const distinctBucketedX = new Set(slots.map((s) => Math.round(s.laneX * 12)));
+  assert.ok(
+    distinctBucketedX.size >= 8,
+    `Expected organic lateral spread across trail (>=8 distinct buckets), got ${distinctBucketedX.size}`,
+  );
+  const minLaneX = Math.min(...slots.map((s) => s.laneX));
+  const maxLaneX = Math.max(...slots.map((s) => s.laneX));
+  assert.ok(minLaneX < -0.62 && maxLaneX > 0.62, `Expected runners spread wide across trail, got [${minLaneX}, ${maxLaneX}]`);
+
+  // Natural idle heading/torso variation so runners never stand like identical soldiers
+  const yawSpread = Math.max(...slots.map((s) => s.idleYawOffsetRad)) - Math.min(...slots.map((s) => s.idleYawOffsetRad));
+  assert.ok(yawSpread > 0.12, `Expected varied natural torso yaw angles in starting corral, got spread ${yawSpread}`);
+
+  // Countdown camera approach glides smoothly from wider framing at 5s to exact 0 offset at GO!
+  const camAt5 = computeCountdownApproachOffset(5);
+  const camAt2 = computeCountdownApproachOffset(2.5);
+  const camAt0 = computeCountdownApproachOffset(0);
+  assert.ok(camAt5.extraBackDist > camAt2.extraBackDist && camAt2.extraBackDist > 0);
+  assert.equal(camAt0.extraBackDist, 0);
+  assert.equal(camAt0.extraHeight, 0);
+  assert.equal(camAt0.fovDelta, 0);
+});
+
+test('AI peloton steering hugs curve apexes, smoothly overtakes nearby runners, and dodges upcoming obstacles continuously', async () => {
+  const { computeBotPelotonSteering } = await import('./rules');
+
+  // 1. Inside-of-curve apex seeking (positive curve -> right +laneX, negative curve -> left -laneX)
+  const rightTurn = computeBotPelotonSteering({
+    laneX: 0,
+    lateralVel: 0,
+    speedKmh: 12,
+    dt: 0.2,
+    preferredLineX: 0,
+    driftPhase: 0,
+    upcomingCurve: 0.8,
+    terrainAffinities: [10, 10, 10],
+    neighbors: [],
+    obstacles: [],
+  });
+  const leftTurn = computeBotPelotonSteering({
+    laneX: 0,
+    lateralVel: 0,
+    speedKmh: 12,
+    dt: 0.2,
+    preferredLineX: 0,
+    driftPhase: 0,
+    upcomingCurve: -0.8,
+    terrainAffinities: [10, 10, 10],
+    neighbors: [],
+    obstacles: [],
+  });
+  assert.ok(rightTurn.desiredLineX > 0.25 && rightTurn.nextLaneX > 0, 'Right bend should pull AI smoothly toward right apex');
+  assert.ok(leftTurn.desiredLineX < -0.25 && leftTurn.nextLaneX < 0, 'Left bend should pull AI smoothly toward left apex');
+
+  // 2. Smooth overtaking/avoidance around a slower runner directly ahead
+  let laneX = 0.05;
+  let latVel = 0;
+  for (let step = 0; step < 12; step++) {
+    const res = computeBotPelotonSteering({
+      laneX,
+      lateralVel: latVel,
+      speedKmh: 14,
+      dt: 0.08,
+      preferredLineX: 0.05,
+      driftPhase: 0,
+      upcomingCurve: 0,
+      terrainAffinities: [10, 10, 10],
+      neighbors: [{ deltaMetersAhead: 2.0, laneX: 0.06, speedKmh: 10.5 }],
+      obstacles: [],
+    });
+    laneX = res.nextLaneX;
+    latVel = res.nextLateralVel;
+  }
+  assert.ok(
+    Math.abs(laneX - 0.06) > 0.22,
+    `Faster runner should steer smoothly around slower runner ahead (final laneX=${laneX.toFixed(3)})`,
+  );
+
+  // 3. Proactive obstacle dodge without snapping
+  let obsLane = 0.1;
+  let obsVel = 0;
+  for (let step = 0; step < 12; step++) {
+    const res = computeBotPelotonSteering({
+      laneX: obsLane,
+      lateralVel: obsVel,
+      speedKmh: 12.5,
+      dt: 0.08,
+      preferredLineX: 0.1,
+      driftPhase: 0,
+      upcomingCurve: 0,
+      terrainAffinities: [10, 10, 10],
+      neighbors: [],
+      obstacles: [{ metersAhead: 5.5, laneX: 0.12, halfWidth: 0.22 }],
+    });
+    assert.ok(Math.abs(res.nextLaneX - obsLane) < 0.2, 'Obstacle avoidance should move smoothly per frame without teleporting');
+    obsLane = res.nextLaneX;
+    obsVel = res.nextLateralVel;
+  }
+  assert.ok(
+    Math.abs(obsLane - 0.12) > 0.28,
+    `AI should clear upcoming trail obstacle smoothly (final laneX=${obsLane.toFixed(3)})`,
+  );
+});
+
+test('procedural and GLB runner rigs hold idle breathing stance during countdown and resume running cleanly at GO!', async () => {
+  const THREE = await import('three');
+  const { createRunner3D } = await import('./threeRunner');
+  const { GLBRunnerManager } = await import('./glbRunnerManager');
+
+  const baseOpts = {
+    jerseyColor: '#d9532f',
+    shortsColor: '#1e293b',
+    skinColor: '#e8bea3',
+    hairColor: '#261d19',
+    shoeAccent: '#38bdf8',
+    bibText: '1',
+    isPlayer: true,
+    longHair: false,
+    gender: 'male' as const,
+    hasPack: false,
+  };
+
+  // Procedural rig idle -> jog transition
+  const procRig = createRunner3D(baseOpts, false);
+  procRig.updateIdle?.(0.016, 1.2);
+  assert.equal(procRig.getAnimState?.(), 'idle');
+  procRig.updateAnimation?.(0.016, 12.0, false, 0, false, false, 0);
+  assert.equal(procRig.getAnimState?.(), 'jog');
+  procRig.dispose();
+
+  // GLB rig idle pauses locomotion on frame 0 and unpauses on GO!
+  const mgr = new GLBRunnerManager();
+  const makeClipScene = (name: string) => {
+    const g = new THREE.Group();
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.4, 1.7, 0.25),
+      new THREE.MeshStandardMaterial({ color: 0xffffff }),
+    );
+    mesh.name = 'Male_Rig';
+    mesh.position.y = 0.85;
+    g.add(mesh);
+    const track = new THREE.QuaternionKeyframeTrack('Male_Rig.quaternion', [0, 0.7], [0, 0, 0, 1, 0, 0.12, 0, 0.99]);
+    return { scene: g, animations: [new THREE.AnimationClip(name, 0.7, [track])] };
+  };
+  const validBuf = new ArrayBuffer(16);
+  new DataView(validBuf).setUint32(0, 0x46546c67, true);
+  await mgr.preloadBundledModels('./models', {
+    fetchImpl: (async () =>
+      new Response(validBuf, { status: 200, headers: { 'content-type': 'model/gltf-binary' } })) as typeof fetch,
+    parseImpl: async (fileName) => makeClipScene(fileName),
+  });
+
+  const glbRig = mgr.createRunnerRig(baseOpts, false);
+  glbRig.updateIdle?.(0.016, 2.0);
+  assert.equal(glbRig.getAnimState?.(), 'idle');
+  glbRig.updateAnimation?.(0.016, 12.0, false, 0, false, false, 0);
+  assert.equal(glbRig.getAnimState?.(), 'jog');
+  glbRig.dispose();
+});
+
+test('physiological trail stamina model computes effortLoad from speed + slope and enforces 3 realistic energy zones', async () => {
+  const {
+    computeEffortLoad,
+    computePhysiologicalStaminaRate,
+    classifyEffortZone,
+  } = await import('./rules');
+
+  // 1. EffortLoad vs slope: uphill sharply raises load, gentle descent (-2..-8%) reduces load, steep descent (<-12%) adds eccentric braking load
+  const flat10 = computeEffortLoad(10, 0);
+  const up1 = computeEffortLoad(10, 1);
+  const up15 = computeEffortLoad(10, 15);
+  const gentleDown5 = computeEffortLoad(10, -5);
+  const gentleDown8 = computeEffortLoad(10, -8);
+  const steepDown18 = computeEffortLoad(10, -18);
+
+  assert.equal(flat10, 10);
+  assert.ok(up1 > flat10 * 1.05, `+1% climb should raise effortLoad noticeably (${up1.toFixed(2)})`);
+  assert.ok(up15 > flat10 * 2.0, `+15% climb should more than double effortLoad (${up15.toFixed(2)})`);
+  assert.ok(gentleDown5 < flat10 * 0.85, `-5% gentle descent should reduce effortLoad (${gentleDown5.toFixed(2)})`);
+  assert.ok(gentleDown8 < flat10 * 0.88, `-8% gentle descent should reduce effortLoad (${gentleDown8.toFixed(2)})`);
+  assert.ok(steepDown18 > flat10 * 1.1, `-18% steep descent should add eccentric braking load (${steepDown18.toFixed(2)})`);
+
+  // 2a. Walking recovery (< 7.5 km/h flat): +1.8% to +2.5%/s -> ~20-28s to recover 50% gauge
+  const walk55 = computePhysiologicalStaminaRate(computeEffortLoad(5.5, 0));
+  const walk70 = computePhysiologicalStaminaRate(computeEffortLoad(7.0, 0));
+  assert.equal(walk55.zone, 'recovery');
+  assert.equal(walk70.zone, 'recovery');
+  assert.ok(walk55.baseDeltaPerSec >= 1.8 && walk55.baseDeltaPerSec <= 2.5, `Walk 5.5 rate=${walk55.baseDeltaPerSec}`);
+  assert.ok(walk70.baseDeltaPerSec >= 1.8 && walk70.baseDeltaPerSec <= 2.5, `Walk 7.0 rate=${walk70.baseDeltaPerSec}`);
+  const secForHalfGauge = 50 / walk62Rate(computePhysiologicalStaminaRate, computeEffortLoad);
+  assert.ok(secForHalfGauge >= 20 && secForHalfGauge <= 30, `50% walk recovery should take 20-30s (got ${secForHalfGauge.toFixed(1)}s)`);
+
+  // 2b. Slow jog micro-recovery (7.6 to 9.5 km/h flat): +0.5% to +0.9%/s
+  const slowJog80 = computePhysiologicalStaminaRate(computeEffortLoad(8.0, 0));
+  const slowJog94 = computePhysiologicalStaminaRate(computeEffortLoad(9.4, 0));
+  assert.equal(slowJog80.zone, 'recovery');
+  assert.equal(slowJog94.zone, 'recovery');
+  assert.ok(slowJog80.baseDeltaPerSec >= 0.5 && slowJog80.baseDeltaPerSec <= 0.9, `Jog 8.0 rate=${slowJog80.baseDeltaPerSec}`);
+  assert.ok(slowJog94.baseDeltaPerSec >= 0.5 && slowJog94.baseDeltaPerSec <= 0.9, `Jog 9.4 rate=${slowJog94.baseDeltaPerSec}`);
+
+  // 2c. Endurance equilibrium (10.0 to 12.5 km/h flat): -0.3% to -0.6%/s
+  const cruise105 = computePhysiologicalStaminaRate(computeEffortLoad(10.5, 0));
+  const cruise122 = computePhysiologicalStaminaRate(computeEffortLoad(12.2, 0));
+  assert.equal(cruise105.zone, 'endurance');
+  assert.equal(cruise122.zone, 'endurance');
+  assert.ok(cruise105.baseDeltaPerSec <= -0.3 && cruise105.baseDeltaPerSec >= -0.6, `Endurance 10.5 rate=${cruise105.baseDeltaPerSec}`);
+  assert.ok(cruise122.baseDeltaPerSec <= -0.3 && cruise122.baseDeltaPerSec >= -0.6, `Endurance 12.2 rate=${cruise122.baseDeltaPerSec}`);
+
+  // 2d. Red zone (sprint > 13.5 km/h or steep climb attack): -1.5% to -3.5%/s (25-45s intense effort)
+  const sprint15 = computePhysiologicalStaminaRate(computeEffortLoad(15.0, 0));
+  const sprint185 = computePhysiologicalStaminaRate(computeEffortLoad(18.5, 0));
+  const climbAttack = computePhysiologicalStaminaRate(computeEffortLoad(8.5, 16));
+  assert.equal(sprint15.zone, 'red');
+  assert.equal(sprint185.zone, 'red');
+  assert.equal(climbAttack.zone, 'red');
+  assert.ok(sprint15.baseDeltaPerSec <= -1.5 && sprint15.baseDeltaPerSec >= -3.5, `Sprint 15 rate=${sprint15.baseDeltaPerSec}`);
+  assert.ok(sprint185.baseDeltaPerSec <= -2.2 && sprint185.baseDeltaPerSec >= -3.6, `Sprint 18.5 rate=${sprint185.baseDeltaPerSec}`);
+  const intenseDurationSec = 100 / Math.abs(sprint185.baseDeltaPerSec);
+  assert.ok(intenseDurationSec >= 25 && intenseDurationSec <= 45, `Intense sprint should last 25-45s (got ${intenseDurationSec.toFixed(1)}s)`);
+
+  // 3. Effort zone classifier matches HUD color semantics
+  assert.equal(classifyEffortZone(1.9), 'recovery');
+  assert.equal(classifyEffortZone(-0.45), 'endurance');
+  assert.equal(classifyEffortZone(-2.4), 'red');
+
+  // 4. Full computeRunnerDynamics integrates physiological zones cleanly for starter runner
+  const stats = createDefaultStats();
+  const character = { name: 'Camille', sex: 'femme' as const, ...stats };
+  const inv = createInitialSaveState().inventory;
+  const dynWalk = computeRunnerDynamics({
+    character, inventory: inv, effort: 8, energy: 60,
+    terrain: 'route', slope: 0, gradePct: 0, raceDistanceKm: 12, boostTimer: 0, boostStrength: 0, hydrationTimer: 0,
+  });
+  const dynSlowJog = computeRunnerDynamics({
+    character, inventory: inv, effort: 24, energy: 60,
+    terrain: 'route', slope: 0, gradePct: 0, raceDistanceKm: 12, boostTimer: 0, boostStrength: 0, hydrationTimer: 0,
+  });
+  const dynEndurance = computeRunnerDynamics({
+    character, inventory: inv, effort: 45, energy: 60,
+    terrain: 'route', slope: 0, gradePct: 0, raceDistanceKm: 12, boostTimer: 0, boostStrength: 0, hydrationTimer: 0,
+  });
+  const dynRed = computeRunnerDynamics({
+    character, inventory: inv, effort: 90, energy: 60,
+    terrain: 'route', slope: 0, gradePct: 0, raceDistanceKm: 12, boostTimer: 0, boostStrength: 0, hydrationTimer: 0,
+  });
+  assert.equal(dynWalk.effortZone, 'recovery');
+  assert.equal(dynSlowJog.effortZone, 'recovery');
+  assert.equal(dynEndurance.effortZone, 'endurance');
+  assert.equal(dynRed.effortZone, 'red');
+  assert.ok(dynWalk.energyDeltaPerSec > dynSlowJog.energyDeltaPerSec && dynSlowJog.energyDeltaPerSec > 0);
+  assert.ok(dynEndurance.energyDeltaPerSec < 0 && dynEndurance.energyDeltaPerSec > dynRed.energyDeltaPerSec);
+});
+
+function walk62Rate(
+  rateFn: (load: number) => { baseDeltaPerSec: number },
+  loadFn: (speed: number, grade: number) => number,
+): number {
+  return rateFn(loadFn(6.2, 0)).baseDeltaPerSec;
+}
+
+test('touch steering applies 8% central deadzone, power-1.6 precision curve, 2.8-3.2 m/s max lateral speed, and smooth center-return pill mapping', async () => {
+  const {
+    DEFAULT_STICK_DEADZONE,
+    MAX_LATERAL_SPEED_MPS,
+    STEER_RESPONSE_EXPONENT,
+    applySteerDeadzoneAndCurve,
+    computeMaxLateralSpeedMps,
+    computeSteerPillPercent,
+    computeThumbstickAxis,
+  } = await import('./controls');
+
+  assert.equal(DEFAULT_STICK_DEADZONE, 0.08);
+  assert.equal(STEER_RESPONSE_EXPONENT, 1.6);
+  assert.ok(MAX_LATERAL_SPEED_MPS >= 2.8 && MAX_LATERAL_SPEED_MPS <= 3.2);
+
+  // 8% central deadzone ignores small involuntary thumb tremors
+  assert.equal(applySteerDeadzoneAndCurve(0), 0);
+  assert.equal(applySteerDeadzoneAndCurve(0.05), 0);
+  assert.equal(applySteerDeadzoneAndCurve(-0.08), 0);
+  assert.equal(computeThumbstickAxis(8, 120), 0); // 6.7% < 8%
+
+  // Progressive quadratic response: Math.sign(x) * Math.pow(rescaled, 1.6)
+  const expectedQuarter = Math.pow((0.25 - 0.08) / 0.92, 1.6);
+  const actualQuarter = applySteerDeadzoneAndCurve(0.25);
+  assert.ok(Math.abs(actualQuarter - expectedQuarter) < 1e-9, `Expected ${expectedQuarter}, got ${actualQuarter}`);
+  assert.ok(actualQuarter < 0.1, `Small thumb movement should stay ultra-fine (<0.1), got ${actualQuarter.toFixed(4)}`);
+  assert.equal(applySteerDeadzoneAndCurve(-0.5), -applySteerDeadzoneAndCurve(0.5), 'Curve must be symmetric');
+  assert.equal(applySteerDeadzoneAndCurve(1), 1);
+  assert.equal(applySteerDeadzoneAndCurve(-1), -1);
+
+  // Gentle max lateral speed strictly within 2.8–3.2 m/s across all concentration stats
+  const minSpeed = computeMaxLateralSpeedMps(0);
+  const starterSpeed = computeMaxLateralSpeedMps(10);
+  const maxSpeed = computeMaxLateralSpeedMps(20);
+  assert.ok(minSpeed >= 2.8 && minSpeed <= 3.2, `Min lateral speed=${minSpeed}`);
+  assert.ok(starterSpeed >= 2.95 && starterSpeed <= 3.05, `Starter lateral speed=${starterSpeed}`);
+  assert.ok(maxSpeed >= 2.8 && maxSpeed <= 3.2 && maxSpeed > minSpeed, `Max lateral speed=${maxSpeed}`);
+
+  // Smoothed pill cursor maps [-1, +1] -> [0%, 100%] and returns cleanly to 50% center at 0
+  assert.equal(computeSteerPillPercent(0, 1.0), 50);
+  assert.equal(computeSteerPillPercent(-1, 1.0), 0);
+  assert.equal(computeSteerPillPercent(1, 1.0), 100);
+});
+
+
+
+
